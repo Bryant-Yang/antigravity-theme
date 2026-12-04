@@ -1862,6 +1862,18 @@ html[data-zen-mode="on"] [data-testid="sidebar-split"] > :first-child {
   margin-top: 2px;
 }
 
+#agy-theme-studio-root .agy-reset-row {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#agy-theme-studio-root .agy-reset-all-btn {
+  width: 100%;
+  text-align: center;
+  padding: 6px 10px;
+}
+
 #agy-theme-studio-root #agy-accent-picker {
   width: 34px;
   height: 22px;

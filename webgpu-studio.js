@@ -3328,7 +3328,10 @@
             <div class="agy-accent-row">
               <span>自定义高亮主色</span>
               <input type="color" id="agy-accent-picker" value="${state.customAccent || "#22d3ee"}" title="自定义界面高亮色" />
-              <button type="button" class="agy-mini-btn" id="agy-accent-reset">恢复默认</button>
+              <button type="button" class="agy-mini-btn" id="agy-accent-reset">清除主色</button>
+            </div>
+            <div class="agy-reset-row">
+              <button type="button" class="agy-mini-btn agy-reset-all-btn" id="agy-reset-all" title="重置所有视觉、动效与音效参数为出厂默认（保留本地壁纸库）">↺ 恢复全部默认设置</button>
             </div>
           </div>
 
@@ -3500,6 +3503,69 @@
     root.querySelector("#agy-accent-reset").addEventListener("click", () => {
       state.customAccent = "";
       applyAccentOverride("");
+      if (state.scene === "wallpaper" && state.autoAccent) {
+        sampleWallpaperAccent();
+      }
+      saveState();
+    });
+
+    // 一键重置所有视觉、动效、音频与排版设置到出厂默认值（保留当前场景与本地壁纸收藏夹）
+    root.querySelector("#agy-reset-all").addEventListener("click", () => {
+      const keepScene = state.scene;
+      const keepTab = state.activeTab;
+      const keepWpId = state.activeWallpaperId;
+      Object.assign(state, DEFAULT_STATE, {
+        scene: keepScene,
+        activeTab: keepTab,
+        activeWallpaperId: keepWpId,
+        sceneFxMap: {},
+        panelOpen: true,
+      });
+      cursorTrail.length = 0;
+
+      // 同步面板内所有滑块、复选框与下拉框
+      const setSlider = (id, valId, val, fmt) => {
+        const s = root.querySelector(id);
+        const v = root.querySelector(valId);
+        if (s) s.value = String(val);
+        if (v) v.textContent = fmt(val);
+      };
+      setSlider("#agy-sl-alpha", "#agy-val-alpha", state.alpha, (v) => `${Math.round(v * 100)}%`);
+      setSlider("#agy-sl-mainblur", "#agy-val-mainblur", state.mainBlur, (v) => `${v}px`);
+      setSlider("#agy-sl-blur", "#agy-val-blur", state.blur, (v) => `${v}px`);
+      setSlider("#agy-sl-keyvol", "#agy-val-keyvol", state.keyVol, (v) => `${Math.round(v * 100)}%`);
+      setSlider("#agy-sl-vol", "#agy-val-vol", state.ambientVol, (v) => `${Math.round(v * 100)}%`);
+
+      const setCb = (id, checked) => {
+        const cb = root.querySelector(id);
+        if (cb) cb.checked = Boolean(checked);
+      };
+      setCb("#agy-wp-rotate", state.wpAutoRotate);
+      setCb("#agy-adaptive-comfort", state.adaptiveComfort);
+      setCb("#agy-auto-accent", state.autoAccent);
+      setCb("#agy-fx-spotlight", state.spotlight);
+      setCb("#agy-fx-halo", state.cursorHalo);
+      setCb("#agy-fx-aipulse", state.aiPulse);
+      setCb("#agy-fx-chime", state.doneChime);
+      setCb("#agy-fx-eco", state.ecoMode);
+      setCb("#agy-fx-particles", state.ambientParticles);
+      setCb("#agy-fx-constellation", state.constellation);
+      setCb("#agy-fx-sparks", state.typingSparks);
+      setCb("#agy-fx-ripple", state.clickRipple);
+      setCb("#agy-fx-trail", state.cursorTrail);
+      setCb("#agy-fx-zen", state.zenMode);
+      const keySel = root.querySelector("#agy-key-sound");
+      if (keySel) keySel.value = state.keySound;
+      setCb("#agy-fx-audio", state.ambientAudio);
+      const picker = root.querySelector("#agy-accent-picker");
+      if (picker) picker.value = "#22d3ee";
+
+      applyAccentOverride("");
+      applyStateToDOM();
+      resizeCanvases();
+      syncAmbientAudio();
+      syncWallpaperRotation();
+      resetPomo(DEFAULT_STATE.pomoMinutes);
       if (state.scene === "wallpaper" && state.autoAccent) {
         sampleWallpaperAccent();
       }
