@@ -1678,7 +1678,8 @@ html[data-ai-pulse-enabled="on"][data-ai-busy="true"] [data-testid="agent-input-
 /* ==========================================================================
    15. 自动取色 / 自定义主色覆写、禅模式、番茄钟顶栏光带与新控件样式
    ========================================================================== */
-html[data-custom-accent="on"] {
+html[data-custom-accent="on"],
+html[data-cosmic-bg="on"][data-scene][data-custom-accent="on"] {
   --atelier-accent: var(--studio-custom-accent);
   --primary: var(--studio-custom-accent) !important;
   --link: var(--studio-custom-accent) !important;
@@ -1688,7 +1689,8 @@ html[data-custom-accent="on"] {
   --glass-border: color-mix(in srgb, var(--studio-custom-accent) 28%, rgba(255, 255, 255, 0.14)) !important;
 }
 
-html[data-custom-accent="on"] body::before {
+html[data-custom-accent="on"] body::before,
+html[data-cosmic-bg="on"][data-scene][data-custom-accent="on"] body::before {
   background: linear-gradient(
     90deg,
     var(--studio-custom-accent) 0%,
@@ -1697,8 +1699,16 @@ html[data-custom-accent="on"] body::before {
   ) !important;
 }
 
-html[data-custom-accent="on"] [data-testid="sidebar-split"] .contents > .bg-sidebar {
+html[data-custom-accent="on"] [data-testid="sidebar-split"] .contents > .bg-sidebar,
+html[data-cosmic-bg="on"][data-scene][data-custom-accent="on"] [data-testid="sidebar-split"] .contents > .bg-sidebar {
   border-color: color-mix(in srgb, var(--studio-custom-accent) 34%, rgba(255, 255, 255, 0.14)) !important;
+}
+
+html[data-cosmic-bg="on"][data-scene][data-custom-accent="on"] [data-testid="agent-input-box"]:focus-within {
+  border-color: var(--studio-custom-accent) !important;
+  box-shadow:
+    0 8px 32px color-mix(in srgb, var(--studio-custom-accent) 26%, transparent),
+    0 0 0 1.5px color-mix(in srgb, var(--studio-custom-accent) 85%, transparent) !important;
 }
 
 /* 禅模式（一键隐藏左侧导航栏 + 保持或拓宽对话阅读区） */
