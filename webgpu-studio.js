@@ -2535,6 +2535,11 @@
       applyAccentOverride(state.customAccent);
     } else if (state.scene !== "wallpaper" || !state.autoAccent) {
       applyAccentOverride("");
+      const picker = document.getElementById("agy-accent-picker");
+      const defaultHex = (SCENE_COLORS[state.scene] && SCENE_COLORS[state.scene][0]) || "#22d3ee";
+      if (picker && picker.value.toLowerCase() !== defaultHex.toLowerCase()) {
+        picker.value = defaultHex;
+      }
     }
 
     html.setAttribute("data-zen-mode", state.zenMode ? "on" : "off");
@@ -3478,7 +3483,14 @@
       state.autoAccent = e.target.checked;
       if (state.autoAccent) {
         state.customAccent = "";
-        sampleWallpaperAccent();
+        applyAccentOverride("");
+        if (state.scene === "wallpaper") {
+          sampleWallpaperAccent();
+        } else {
+          const picker = root.querySelector("#agy-accent-picker");
+          const defaultHex = (SCENE_COLORS[state.scene] && SCENE_COLORS[state.scene][0]) || "#22d3ee";
+          if (picker) picker.value = defaultHex;
+        }
       } else if (!state.customAccent) {
         applyAccentOverride("");
       }
@@ -3503,6 +3515,9 @@
     root.querySelector("#agy-accent-reset").addEventListener("click", () => {
       state.customAccent = "";
       applyAccentOverride("");
+      const picker = root.querySelector("#agy-accent-picker");
+      const defaultHex = (SCENE_COLORS[state.scene] && SCENE_COLORS[state.scene][0]) || "#22d3ee";
+      if (picker) picker.value = defaultHex;
       if (state.scene === "wallpaper" && state.autoAccent) {
         sampleWallpaperAccent();
       }
