@@ -133,7 +133,7 @@ html[style*="color-scheme: light"] {
       自动响应：系统深色 / html.dark / data-theme="dark" / CDP 检测标记
    ========================================================================== */
 @media (prefers-color-scheme: dark) {
-  :root:not(.light):not([data-theme="light"]):not([data-atelier-mode="light"]):not([style*="color-scheme: light"]) {
+  :root:where(:not(.light):not([data-theme="light"]):not([data-atelier-mode="light"]):not([style*="color-scheme: light"])) {
     color-scheme: dark;
 
     --atelier-bg: #211d19;
@@ -759,6 +759,16 @@ html[data-cosmic-bg="on"] [data-testid*="side-chat" i] {
   background-color: transparent !important;
 }
 
+/* 消除对话列表底部/顶部原生 var(--background) 实色渐隐遮罩条（避免在输入框上方及左右拉出黑边） */
+html[data-cosmic-bg="on"] [data-testid="conversation-view"] .pointer-events-none[style*="var(--background)"],
+html[data-cosmic-bg="on"] [data-main-content-body] .pointer-events-none[style*="linear-gradient"][style*="var(--background)"],
+html[data-cosmic-bg="on"] [data-side-panel-body] .pointer-events-none[style*="linear-gradient"][style*="var(--background)"],
+html[data-cosmic-bg="on"] [data-tiling-pane] .pointer-events-none[style*="linear-gradient"][style*="var(--background)"],
+html[data-cosmic-bg="on"] [data-testid="conversation-view"] .pointer-events-none[class*="from-background"] {
+  background: transparent !important;
+  background-image: none !important;
+}
+
 /* 右侧侧边聊天 / Side Question / 分屏标签页内的输入框同步使用玻璃态 */
 html[data-cosmic-bg="on"] [data-side-panel-body] [data-testid="agent-input-box"],
 html[data-cosmic-bg="on"] [data-tiling-pane] [data-testid="agent-input-box"] {
@@ -1148,6 +1158,65 @@ html[data-cosmic-bg="on"][data-scene="snowfall"] body::before {
 html[data-cosmic-bg="on"][data-scene="snowfall"] [data-testid="sidebar-split"] .contents > .bg-sidebar {
   background: rgba(10, 16, 30, var(--studio-glass-alpha, 0.24)) !important;
   border-color: rgba(147, 197, 253, 0.24) !important;
+}
+
+/* (20) 远海海平线（Open Sea Horizon · 沉静深海石板玻璃 + 海沫青 / 夕阳珊瑚动态双调 + 极清白字） */
+html[data-cosmic-bg="on"][data-scene="opensea"] {
+  --atelier-accent: #7fd6d2;
+  --atelier-fg: #f3f7f8;
+  --atelier-fg-muted: #a6b7bf;
+  --foreground: #f3f7f8 !important;
+  --secondary-foreground: #dce7ec !important;
+  --muted-foreground: #a6b7bf !important;
+  --primary: #7fd6d2 !important;
+  --link: #9ee7e3 !important;
+  --focus-ring-color: #7fd6d2 !important;
+  --sidebar-secondary: rgba(127, 214, 210, 0.15) !important;
+  --border: rgba(208, 232, 236, 0.12) !important;
+  --glass-border: rgba(208, 232, 236, 0.15) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-sunset="on"] {
+  --atelier-accent: #f39a7c;
+  --primary: #f39a7c !important;
+  --link: #ffd099 !important;
+  --focus-ring-color: #f39a7c !important;
+  --sidebar-secondary: rgba(243, 154, 124, 0.16) !important;
+  --border: rgba(255, 200, 176, 0.16) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"] body::before {
+  background: linear-gradient(90deg, rgba(127, 214, 210, 0.72) 0%, rgba(127, 214, 210, 0.22) 42%, transparent 100%) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-sunset="on"] body::before {
+  background: linear-gradient(90deg, rgba(243, 154, 124, 0.8) 0%, rgba(255, 208, 153, 0.32) 48%, transparent 100%) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-testid="sidebar-split"] .contents > .bg-sidebar {
+  background: rgba(14, 21, 26, max(0.46, var(--studio-glass-alpha, 0.24))) !important;
+  border-color: rgba(210, 232, 236, 0.1) !important;
+  box-shadow: 0 18px 44px rgba(2, 8, 12, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-main-content-body] {
+  background: rgba(11, 18, 23, max(0.32, var(--studio-main-alpha, 0.32))) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-side-panel-body] {
+  background-color: rgba(11, 18, 23, max(0.36, var(--studio-main-alpha, 0.32))) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-main-content-body] p,
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-main-content-body] li,
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-main-content-body] h1,
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-main-content-body] h2,
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-main-content-body] h3,
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-testid="conversation-row-sidebar"],
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-testid="new-conversation-button"],
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-testid="settings-button"] {
+  color: #f3f7f8 !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"] [data-testid="agent-input-box"] {
+  background-color: rgba(10, 17, 22, 0.72) !important;
+  border-color: rgba(200, 226, 230, 0.16) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-sunset="on"] [data-testid="agent-input-box"] {
+  background-color: rgba(18, 15, 20, 0.7) !important;
+  border-color: rgba(255, 192, 166, 0.22) !important;
 }
 
 /* ==========================================================================
@@ -1882,6 +1951,49 @@ html[data-zen-mode="on"] [data-testid="sidebar-split"] > :first-child {
   width: 100%;
   text-align: center;
   padding: 6px 10px;
+}
+
+/* 远海海平线专属「潮汐实验台」控件样式（呼应 Open Sea 航海仪器角标与夕阳日光渐进条） */
+#agy-theme-studio-root .agy-ocean-lab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: linear-gradient(155deg, rgba(6, 22, 28, 0.72), rgba(4, 13, 18, 0.82));
+  border: 1px solid rgba(143, 233, 228, 0.24);
+  box-shadow: inset 0 1px 0 rgba(223, 247, 244, 0.1);
+}
+
+#agy-theme-studio-root .agy-ocean-lab::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 14px;
+  height: 14px;
+  border-top: 1.5px solid #8fe9e4;
+  border-right: 1.5px solid #8fe9e4;
+  border-top-right-radius: 10px;
+  pointer-events: none;
+}
+
+#agy-theme-studio-root .agy-ocean-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+#agy-theme-studio-root .agy-ocean-presets .agy-mini-btn {
+  padding: 5px 2px;
+  text-align: center;
+  font-size: 11px;
+}
+
+#agy-theme-studio-root #agy-sl-daylight {
+  accent-color: #ff9b7c;
 }
 
 #agy-theme-studio-root #agy-accent-picker {

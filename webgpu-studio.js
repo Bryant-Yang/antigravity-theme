@@ -36,6 +36,8 @@
     ecoMode: true,
     lightning: true,
     sceneFxMap: {},
+    oceanWave: 34, // 10 ~ 100（远海海平线专属：波浪大小）
+    oceanDaylight: 62, // 0 ~ 100（远海海平线专属：0 夕阳黄昏 ~ 100 午后海雾）
     aiPulse: true,
     spotlight: true,
     typingSparks: true,
@@ -94,6 +96,10 @@
       fxFlag: f32,
       aiBusy: f32,
       dayTime: f32,
+      extra0: f32,
+      extra1: f32,
+      extra2: f32,
+      extra3: f32,
     };
 
     @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -1522,7 +1528,227 @@
     }
   `;
 
+  // (20) 远海海平线（Open Sea Horizon · 高机位解析 Gerstner 远海涌浪 + 12 阶 Nyquist 细密风纹 + 潮汐实验台）
+  const SHADER_OPENSEA = WGSL_COMMON + /* wgsl */ `
+    // 6 方向宏大远海涌浪：在远景海平线勾勒出宽阔起伏的 3D 海丘剪影
+    fn oceanMacroHeight(p: vec2f, t: f32, ampScale: f32) -> f32 {
+      var h = 0.0;
+      let dirs = array<vec2f, 6>(
+        vec2f( 0.19,  0.982),
+        vec2f(-0.31,  0.951),
+        vec2f( 0.52,  0.854),
+        vec2f(-0.58,  0.815),
+        vec2f( 0.11,  0.994),
+        vec2f(-0.44,  0.898)
+      );
+      let freqs = array<f32, 6>(0.068, 0.105, 0.162, 0.245, 0.365, 0.525);
+      let amps  = array<f32, 6>(0.92,  0.60,  0.36,  0.21,  0.125, 0.072);
+      let spds  = array<f32, 6>(0.72,  0.88,  1.08,  1.32,  1.58,  1.88);
+
+      for (var i = 0; i < 6; i = i + 1) {
+        let ph = dot(p, dirs[i]) * freqs[i] + t * spds[i] + f32(i) * 1.73;
+        let s = sin(ph) * 0.5 + 0.5;
+        h += pow(s, 1.72) * amps[i] * ampScale;
+      }
+      return h;
+    }
+
+    // 精确解析法线（6 宏观涌浪 + 12 阶逐阶 Nyquist 抗锯齿高频毛细波）：近中远景皆呈照片级细密波鳞
+    fn oceanAnalyticalNormal(p: vec2f, t: f32, ampScale: f32, dist: f32) -> vec3f {
+      var grad = vec2f(0.0);
+
+      // 1) 宏观 6 浪精确导数
+      let dirsM = array<vec2f, 6>(
+        vec2f( 0.19,  0.982),
+        vec2f(-0.31,  0.951),
+        vec2f( 0.52,  0.854),
+        vec2f(-0.58,  0.815),
+        vec2f( 0.11,  0.994),
+        vec2f(-0.44,  0.898)
+      );
+      let freqsM = array<f32, 6>(0.068, 0.105, 0.162, 0.245, 0.365, 0.525);
+      let ampsM  = array<f32, 6>(0.92,  0.60,  0.36,  0.21,  0.125, 0.072);
+      let spdsM  = array<f32, 6>(0.72,  0.88,  1.08,  1.32,  1.58,  1.88);
+
+      for (var i = 0; i < 6; i = i + 1) {
+        let ph = dot(p, dirsM[i]) * freqsM[i] + t * spdsM[i] + f32(i) * 1.73;
+        let s = max(sin(ph) * 0.5 + 0.5, 0.001);
+        let dhdph = 0.86 * pow(s, 0.72) * cos(ph);
+        grad += dirsM[i] * (freqsM[i] * ampsM[i] * ampScale * dhdph);
+      }
+
+      // 2) 12 阶黄金角高频风纹毛细波（密集细碎的深海微浪波鳞，近中景皆呈高解析摄影质感）
+      let microScale = 0.62 + 0.42 * ampScale;
+      var mFreq = 1.62;
+      var mAmp = 0.076 * microScale;
+      var ang = 0.42;
+      let warp = vec2f(sin(p.y * 0.24 + t * 0.32), cos(p.x * 0.22 - t * 0.28)) * 0.62;
+      let pw = p + warp;
+      for (var j = 0; j < 12; j = j + 1) {
+        let fj = f32(j);
+        let dir = vec2f(cos(ang), sin(ang));
+        let spd = 1.45 + fj * 0.34;
+        let ph = dot(pw, dir) * mFreq + t * spd + fj * 2.41;
+        let s = sin(ph);
+        let c = cos(ph);
+        let slope = c * (1.0 + 0.54 * s);
+        let nyquist = 1.0 / (1.0 + pow(dist * mFreq * 0.0025, 2.0));
+        grad += dir * (mFreq * mAmp * slope * nyquist);
+        ang += 2.39996;
+        mFreq *= 1.27;
+        mAmp *= 0.815;
+      }
+
+      return normalize(vec3f(-grad.x, 1.0, -grad.y));
+    }
+
+    fn seaSky(rd: vec3f, sunDir: vec3f, dayMix: f32) -> vec3f {
+      let y = max(rd.y, 0.0);
+      // 沉静深邃北欧石板海洋天幕（压低亮度确保顶部白字与侧栏极清可读）
+      let sunsetZenith  = vec3f(0.055, 0.068, 0.105);
+      let sunsetMid     = vec3f(0.175, 0.135, 0.155);
+      let sunsetHorizon = vec3f(0.58,  0.32,  0.22);
+
+      let dayZenith     = vec3f(0.088, 0.114, 0.130);
+      let dayMid        = vec3f(0.118, 0.156, 0.176);
+      let dayHorizon    = vec3f(0.198, 0.256, 0.278);
+
+      let zenith = mix(sunsetZenith, dayZenith, dayMix);
+      let midCol = mix(sunsetMid, dayMid, dayMix);
+      let horiz  = mix(sunsetHorizon, dayHorizon, dayMix);
+
+      var sky = mix(horiz, midCol, pow(clamp(y * 3.8, 0.0, 1.0), 0.52));
+      sky = mix(sky, zenith, pow(clamp(y, 0.0, 1.0), 0.7));
+
+      // 极淡远海平流雾
+      let skyUV = rd.xz / (y + 0.24);
+      let haze = fbm(skyUV * 0.34 + vec2f(u.time * 0.006, -u.time * 0.004));
+      sky = mix(sky, horiz * 1.08, haze * 0.10 * (1.0 - y));
+
+      // 克制柔和太阳天光晕（夕阳呈现暖桃金天际光幕；白昼为均匀阴晴北欧天光，不形成刺眼中心光柱）
+      let sunCos = max(dot(rd, sunDir), 0.0);
+      let sunWarm = mix(vec3f(0.95, 0.50, 0.30), vec3f(0.48, 0.62, 0.66), dayMix);
+      sky += sunWarm * pow(sunCos, 6.0) * mix(0.52, 0.08, dayMix);
+      sky += mix(vec3f(1.0, 0.78, 0.52), vec3f(0.70, 0.82, 0.84), dayMix) * pow(sunCos, 72.0) * mix(0.68, 0.06, dayMix);
+      return sky;
+    }
+
+    @fragment
+    fn fs(v: VsOut) -> @location(0) vec4f {
+      let uv = v.uv;
+      let aspect = u.resolution.x / max(u.resolution.y, 1.0);
+      let p = (uv - 0.5) * vec2f(aspect, 1.0);
+      let t = u.time * 0.62;
+      let m = (u.mouse - 0.5);
+
+      let waveNorm = clamp(u.extra0, 0.08, 1.0);
+      let dayMix = clamp(u.extra1, 0.0, 1.0);
+      let ampScale = 0.34 + pow(waveNorm, 1.18) * 1.55;
+
+      // 太阳方向（黄昏居中低垂铺开碎金毯；白昼偏侧柔光避免正文正中出现刺眼亮带）
+      let sunElev = mix(0.06, 0.42, dayMix);
+      let sunAz = mix(0.06, 0.46, dayMix) + m.x * 0.10;
+      let sunDir = normalize(vec3f(sunAz, sunElev, 1.0));
+
+      // 高机位辽阔远海视角（海平线位于顶部 ~30%，整片视口皆铺满细密立体的深海波鳞）
+      let ro = vec3f(m.x * 1.3, 8.8 + ampScale * 1.1, t * 1.35);
+      let pitch = -0.145 - m.y * 0.024;
+      let cp = cos(pitch);
+      let sp = sin(pitch);
+      let rawRd = normalize(vec3f(p.x * 1.08, p.y * 1.08, 1.48));
+      let rd = normalize(vec3f(rawRd.x, rawRd.y * cp + rawRd.z * sp, -rawRd.y * sp + rawRd.z * cp));
+
+      let skyCol = seaSky(rd, sunDir, dayMix);
+      var col = skyCol;
+
+      if (rd.y < 0.03) {
+        let maxD = 280.0;
+        let basePlaneT = clamp((ampScale * 0.9 - ro.y) / min(rd.y, -0.002), 1.5, maxD);
+        var tMin = max(1.5, basePlaneT * 0.52);
+        var tMax = min(maxD, basePlaneT * 1.72);
+        var hitT = basePlaneT;
+        var found = false;
+        let stepSize = (tMax - tMin) / 14.0;
+        for (var i = 0; i < 14; i = i + 1) {
+          let curT = tMin + stepSize * f32(i);
+          let pos = ro + rd * curT;
+          if (pos.y < oceanMacroHeight(pos.xz, t, ampScale)) {
+            tMax = curT;
+            tMin = max(1.5, curT - stepSize);
+            found = true;
+            break;
+          }
+        }
+        if (found) {
+          for (var j = 0; j < 5; j = j + 1) {
+            let midT = 0.5 * (tMin + tMax);
+            let pos = ro + rd * midT;
+            if (pos.y < oceanMacroHeight(pos.xz, t, ampScale)) {
+              tMax = midT;
+            } else {
+              tMin = midT;
+            }
+          }
+          hitT = 0.5 * (tMin + tMax);
+        }
+
+        let hitPos = ro + rd * hitT;
+        let dist = hitT;
+        let normal = oceanAnalyticalNormal(hitPos.xz, t, ampScale, dist);
+        let macroH = oceanMacroHeight(hitPos.xz, t, ampScale);
+
+        let viewDir = -rd;
+        let ndotv = max(dot(normal, viewDir), 0.0);
+        let fresnel = clamp(0.028 + 0.92 * pow(1.0 - ndotv, 4.2), 0.0, 1.0);
+
+        // 沉静北欧银青天光反射：均匀勾勒每一道微浪迎光棱，背光谷沉入深海墨青
+        let reflDir = reflect(rd, normal);
+        let reflCol = seaSky(vec3f(reflDir.x, max(reflDir.y, 0.015), reflDir.z), sunDir, dayMix) * mix(1.22, 1.46, dayMix);
+
+        // 深渊墨青波谷 + 细腻深海青绿次表面透射
+        let deepCol = mix(vec3f(0.008, 0.016, 0.028), vec3f(0.006, 0.026, 0.036), dayMix);
+        let sssCol  = mix(vec3f(0.048, 0.115, 0.135), vec3f(0.026, 0.106, 0.124), dayMix);
+        let crestN  = clamp(macroH / max(ampScale * 1.75, 0.25), 0.0, 1.0);
+        let rimKey  = max(dot(normal, normalize(vec3f(0.18, 0.62, 0.76))), 0.0);
+        let bodyCol = mix(deepCol, sssCol, clamp(crestN * 0.56 + rimKey * 0.36, 0.0, 1.0));
+
+        var water = mix(bodyCol, reflCol, fresnel * 0.86);
+
+        // 细碎毛细波迎光面点状碎银 / 碎金反光（白昼极度克制均匀，夕阳铺展暖金水波光带）
+        let halfVec = normalize(sunDir + viewDir);
+        let ndoth = max(dot(normal, halfVec), 0.0);
+        let specCore = pow(ndoth, mix(260.0, 210.0, dayMix));
+        let specGlow = pow(ndoth, mix(36.0, 28.0, dayMix));
+        let specTint = mix(vec3f(1.0, 0.68, 0.44), vec3f(0.64, 0.80, 0.84), dayMix);
+        let fxBoost = 1.0 + u.fxFlag * 0.42;
+        water += specTint * (specCore * mix(3.2, 0.38, dayMix) * fxBoost + specGlow * mix(0.24, 0.045, dayMix));
+
+        // 精细迎风浪沫纹理（仅高海况 / 陡坡处轻描淡写浮现）
+        let slope = 1.0 - normal.y;
+        let fTex = fbm(hitPos.xz * 0.55 + vec2f(t * 0.18, -t * 0.14));
+        let foamThres = 0.64 - waveNorm * 0.24 - u.fxFlag * 0.05;
+        let foam = smoothstep(foamThres, foamThres + 0.30, crestN * 0.58 + slope * 1.48 + fTex * 0.32)
+                 * smoothstep(0.24, 0.58, waveNorm + u.fxFlag * 0.14)
+                 * exp(-dist * 0.0085);
+        let foamCol = mix(vec3f(0.84, 0.72, 0.64), vec3f(0.62, 0.74, 0.78), dayMix);
+        water = mix(water, foamCol, clamp(foam * 0.56, 0.0, 0.60));
+
+        // 远景轻柔海雾，仅柔和过渡地平线，绝不把中前景洗白
+        let fog = 1.0 - exp(-dist * dist * 0.000046);
+        let horizMask = smoothstep(0.022, -0.004, rd.y);
+        col = mix(skyCol, mix(water, skyCol, clamp(fog, 0.0, 1.0)), horizMask);
+      }
+
+      // 轻暗角稳住画面重心
+      let vig = 1.0 - smoothstep(0.62, 1.55, length(p * vec2f(0.75, 1.0)));
+      col *= 0.88 + 0.12 * vig;
+
+      return vec4f(aces(col), 1.0);
+    }
+  `;
+
   const SHADER_MAP = {
+    opensea: SHADER_OPENSEA,
     cyberrain: SHADER_CYBERRAIN,
     cosmic: SHADER_COSMIC,
     blackhole: SHADER_BLACKHOLE,
@@ -1585,7 +1811,7 @@
   let device = null;
   let gpuCtx = null;
   let uniformBuffer = null;
-  let uniformData = new Float32Array(8);
+  let uniformData = new Float32Array(12);
   const pipelines = {};
   const bindGroups = {};
 
@@ -1598,6 +1824,7 @@
   const ripples = [];
 
   const SCENE_COLORS = {
+    opensea: ["#8fe9e4", "#5ebbc2", "#b8f5f1"],
     cyberrain: ["#22d3ee", "#f43f8e", "#a855f7"],
     cosmic: ["#8aa8ff", "#c084fc", "#f3b58e"],
     blackhole: ["#f59e0b", "#fb923c", "#fde68a"],
@@ -1623,6 +1850,7 @@
 
   // 每套内置场景的专属增色特效名称（保留完整基础场景，开启后叠加独特亮点，由 u.fxFlag 驱动）
   const SCENE_FX_META = {
+    opensea: "✨ 碎银日辉与白沫",
     cyberrain: "⚡ 雨夜闪电",
     changan: "🏮 孔明灯升空",
     snowfall: "✨ 雪夜极光纱",
@@ -1717,7 +1945,7 @@
 
   function getAmbientProfile(scene) {
     if (scene === "cyberrain" || scene === "sakura" || scene === "bamboo" || scene === "changan") return "rain";
-    if (scene === "abyssal" || scene === "biolum") return "ocean";
+    if (scene === "abyssal" || scene === "biolum" || scene === "opensea") return "ocean";
     if (scene === "ember") return "fire";
     if (
       scene === "inkwash" ||
@@ -1983,7 +2211,8 @@
   }
 
   function resizeCanvases() {
-    const maxDpr = state.ecoMode ? 0.85 : 1.5;
+    // 远海海平线含高频细密海面波鳞，保持视网膜高清晰度避免发糊
+    const maxDpr = state.scene === "opensea" ? (state.ecoMode ? 1.5 : 2.0) : state.ecoMode ? 0.85 : 1.5;
     const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     const w = Math.max(1, Math.floor(window.innerWidth * dpr));
     const h = Math.max(1, Math.floor(window.innerHeight * dpr));
@@ -2560,6 +2789,12 @@
     if (fxCb && exclusiveTitle) {
       fxCb.checked = isSceneFxEnabled(state.scene);
     }
+    const oceanLab = document.getElementById("agy-ocean-lab");
+    if (oceanLab) {
+      oceanLab.style.display = state.scene === "opensea" ? "flex" : "none";
+    }
+    html.setAttribute("data-ocean-sunset", state.scene === "opensea" && Number(state.oceanDaylight) < 38 ? "on" : "off");
+    resizeCanvases();
 
     const nowHr = new Date().getHours() + new Date().getMinutes() / 60;
     const isCircadianDay = state.scene === "circadian" && nowHr >= 7.5 && nowHr <= 16.8;
@@ -3006,8 +3241,8 @@
       }
     }
 
-    // 2. 漂浮星尘与光标引力星座连线（默认开启，零 shadowBlur 双层圆绘制以保持极低 CPU 占用）
-    if (state.constellation) {
+    // 2. 漂浮星尘与光标引力星座连线（远海场景保持海面纯净，不叠浮空星点）
+    if (state.constellation && state.scene !== "opensea") {
       const w = fxCanvas.width;
       const h = fxCanvas.height;
       const nearNodes = [];
@@ -3097,8 +3332,8 @@
       fxCtx.globalAlpha = 1;
     }
 
-    // 2.5 场景专属飘浮微粒（花瓣 / 雪花 / 萤火 / 暖金箔 / 火星，自动适配当前场景）
-    if (state.ambientParticles) {
+    // 2.5 场景专属飘浮微粒（远海场景保持写实海面纯净，不叠浮空光斑）
+    if (state.ambientParticles && state.scene !== "opensea") {
       const w = fxCanvas.width;
       const h = fxCanvas.height;
       const nowSec = performance.now() * 0.001;
@@ -3232,6 +3467,7 @@
     root.id = UI_ROOT_ID;
 
     const SCENES_DARK = [
+      { id: "opensea", label: "🌊 远海海平线" },
       { id: "cyberrain", label: "🌧️ 赛博雨夜" },
       { id: "changan", label: "🏮 长安雨巷" },
       { id: "snowfall", label: "❄️ 极地雪夜" },
@@ -3362,6 +3598,23 @@
               <div class="agy-studio-sec-label">当前主题专属</div>
               <div class="agy-toggles">
                 <label><input type="checkbox" id="agy-fx-scene-cb" ${isSceneFxEnabled(state.scene) ? "checked" : ""}/> <span id="agy-fx-scene-label">${SCENE_FX_META[state.scene] || "⚡ 主题特效"}</span></label>
+              </div>
+              <div class="agy-ocean-lab" id="agy-ocean-lab" style="${state.scene === "opensea" ? "display:flex" : "display:none"}">
+                <div class="agy-ocean-presets">
+                  <button type="button" class="agy-mini-btn" id="agy-ocean-calm">01 平静</button>
+                  <button type="button" class="agy-mini-btn" id="agy-ocean-sunset">02 夕阳</button>
+                  <button type="button" class="agy-mini-btn" id="agy-ocean-high">03 高海况</button>
+                </div>
+                <label class="agy-slider-row">
+                  <span>波浪大小</span>
+                  <input type="range" id="agy-sl-wave" min="10" max="100" step="2" value="${state.oceanWave}" />
+                  <em id="agy-val-wave">${state.oceanWave}</em>
+                </label>
+                <label class="agy-slider-row">
+                  <span>日光时刻</span>
+                  <input type="range" id="agy-sl-daylight" min="0" max="100" step="2" value="${state.oceanDaylight}" />
+                  <em id="agy-val-daylight">${state.oceanDaylight < 35 ? "黄昏" : state.oceanDaylight < 65 ? "金色" : "午后"}</em>
+                </label>
               </div>
             </div>
           </div>
@@ -3550,6 +3803,11 @@
       setSlider("#agy-sl-blur", "#agy-val-blur", state.blur, (v) => `${v}px`);
       setSlider("#agy-sl-keyvol", "#agy-val-keyvol", state.keyVol, (v) => `${Math.round(v * 100)}%`);
       setSlider("#agy-sl-vol", "#agy-val-vol", state.ambientVol, (v) => `${Math.round(v * 100)}%`);
+      setSlider("#agy-sl-wave", "#agy-val-wave", state.oceanWave, (v) => `${v}`);
+      setSlider("#agy-sl-daylight", "#agy-val-daylight", state.oceanDaylight, (v) =>
+        v < 35 ? "黄昏" : v < 65 ? "金色" : "午后"
+      );
+      root.querySelectorAll(".agy-ocean-presets .agy-mini-btn").forEach((b) => b.classList.remove("primary"));
 
       const setCb = (id, checked) => {
         const cb = root.querySelector(id);
@@ -3698,6 +3956,51 @@
       }
       saveState();
     });
+
+    // 远海海平线专属「潮汐实验台」控件（平静 / 夕阳 / 高海况预设 + 波浪大小 + 日光时刻）
+    const slWave = root.querySelector("#agy-sl-wave");
+    const valWave = root.querySelector("#agy-val-wave");
+    const slDay = root.querySelector("#agy-sl-daylight");
+    const valDay = root.querySelector("#agy-val-daylight");
+    const btnCalm = root.querySelector("#agy-ocean-calm");
+    const btnSunset = root.querySelector("#agy-ocean-sunset");
+    const btnHigh = root.querySelector("#agy-ocean-high");
+    const fmtDaylight = (v) => (v < 35 ? "黄昏" : v < 65 ? "金色" : "午后");
+    const syncOceanPresetHighlight = () => {
+      const w = Number(state.oceanWave);
+      const d = Number(state.oceanDaylight);
+      if (btnCalm) btnCalm.classList.toggle("primary", w <= 26 && d >= 55);
+      if (btnSunset) btnSunset.classList.toggle("primary", d < 38);
+      if (btnHigh) btnHigh.classList.toggle("primary", w >= 72 && d >= 38);
+    };
+    const applyOceanPreset = (wave, daylight) => {
+      state.oceanWave = wave;
+      state.oceanDaylight = daylight;
+      if (slWave) slWave.value = String(wave);
+      if (valWave) valWave.textContent = String(wave);
+      if (slDay) slDay.value = String(daylight);
+      if (valDay) valDay.textContent = fmtDaylight(daylight);
+      syncOceanPresetHighlight();
+      applyStateToDOM();
+      saveState();
+    };
+    slWave.addEventListener("input", () => {
+      state.oceanWave = Number(slWave.value);
+      valWave.textContent = String(state.oceanWave);
+      syncOceanPresetHighlight();
+      saveState();
+    });
+    slDay.addEventListener("input", () => {
+      state.oceanDaylight = Number(slDay.value);
+      valDay.textContent = fmtDaylight(state.oceanDaylight);
+      syncOceanPresetHighlight();
+      applyStateToDOM();
+      saveState();
+    });
+    btnCalm.addEventListener("click", () => applyOceanPreset(18, 78));
+    btnSunset.addEventListener("click", () => applyOceanPreset(44, 14));
+    btnHigh.addEventListener("click", () => applyOceanPreset(88, 72));
+    syncOceanPresetHighlight();
     root.querySelector("#agy-fx-aipulse").addEventListener("change", (e) => {
       state.aiPulse = e.target.checked;
       applyStateToDOM();
@@ -3818,6 +4121,7 @@
       "data-cursor-halo",
       "data-magnetic",
       "data-wp-filter",
+      "data-ocean-sunset",
     ].forEach((attr) => html.removeAttribute(attr));
     html.classList.remove("agy-scene-morphing");
     [
@@ -3929,6 +4233,12 @@
       uniformData[5] = isSceneFxEnabled(state.scene) ? 1.0 : 0.0;
       uniformData[6] = aiBusySmooth;
       uniformData[7] = dayTime;
+      const oceanWaveVal = Number.isFinite(Number(state.oceanWave)) ? Number(state.oceanWave) : 34;
+      const oceanDayVal = Number.isFinite(Number(state.oceanDaylight)) ? Number(state.oceanDaylight) : 62;
+      uniformData[8] = oceanWaveVal / 100;
+      uniformData[9] = oceanDayVal / 100;
+      uniformData[10] = 0.0;
+      uniformData[11] = 0.0;
       device.queue.writeBuffer(uniformBuffer, 0, uniformData);
 
       const encoder = device.createCommandEncoder();

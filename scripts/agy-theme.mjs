@@ -22,18 +22,27 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const DEFAULT_CSS_PATH = path.join(ROOT_DIR, "warm-atelier.css");
 const STUDIO_SCRIPT_PATH = path.join(ROOT_DIR, "webgpu-studio.js");
 const VALID_SCENES = [
+  "opensea",
   "cyberrain",
+  "changan",
+  "snowfall",
   "cosmic",
   "blackhole",
   "aurora",
+  "biolum",
+  "bamboo",
+  "prism",
+  "dune",
   "synthwave",
   "abyssal",
-  "wallpaper",
   "chrome",
   "sakura",
   "ember",
-  "inkwash",
   "circadian",
+  "sunlit",
+  "inkwash",
+  "matcha",
+  "wallpaper",
   "none",
 ];
 const STYLE_ID = "warm-atelier-theme";
