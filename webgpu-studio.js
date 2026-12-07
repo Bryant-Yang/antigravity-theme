@@ -36,8 +36,11 @@
     ecoMode: true,
     lightning: true,
     sceneFxMap: {},
-    oceanWave: 34, // 10 ~ 100（远海海平线专属：波浪大小）
-    oceanDaylight: 62, // 0 ~ 100（远海海平线专属：0 夕阳黄昏 ~ 100 午后海雾）
+    oceanWave: 18, // 10 ~ 100（远海海平线默认：平静海况）
+    oceanDaylight: 78, // 0 ~ 100（远海海平线默认：午后冷石板海天）
+    oceanLightning: 35, // 0 ~ 100（远海海平线默认：远雷闪电）
+    openseaFxCustom: false, // 用户是否在远海场景手动改过微粒/星座开关
+    nonOceanFx: null, // 切入远海前保留的其他场景微粒/星座状态
     aiPulse: true,
     spotlight: true,
     typingSparks: true,
@@ -71,6 +74,13 @@
     const merged = { ...DEFAULT_STATE, ...saved, panelOpen: false };
     if (INITIAL_SCENE_OVERRIDE) {
       merged.scene = INITIAL_SCENE_OVERRIDE;
+    }
+    if (merged.scene === "opensea" && !merged.openseaFxCustom) {
+      if (!merged.nonOceanFx) {
+        merged.nonOceanFx = { p: merged.ambientParticles, c: merged.constellation };
+      }
+      merged.ambientParticles = false;
+      merged.constellation = false;
     }
     return merged;
   }
@@ -1610,6 +1620,125 @@
       return sky;
     }
 
+    // 锯齿状自然分叉电弧折线偏移（针对可见海天仰角 [0, 0.195] 标定自然紧致的纵深拐折）
+    fn boltJitter(y: f32, seed: f32) -> f32 {
+      let a = abs(fract(y * 12.5 + seed * 7.13) - 0.5) - 0.25;
+      let b = abs(fract(y * 31.7 + seed * 19.4) - 0.5) - 0.25;
+      let c = abs(fract(y * 72.3 + seed * 41.7) - 0.5) - 0.25;
+      let d = abs(fract(y * 148.0 + seed * 83.2) - 0.5) - 0.25;
+      return a * 0.105 + b * 0.046 + c * 0.020 + d * 0.008;
+    }
+
+    // 计算当前帧的海上雷暴闪电状态：vec4(flashEnv, boltAz, hasBolt, seed)
+    fn oceanStormState(timeSec: f32, stormInt: f32) -> vec4f {
+      if (stormInt <= 0.005) {
+        return vec4f(0.0);
+      }
+      // 随强度调节落雷间隔：微弱远雷约 9.0s 一次，强风暴约 2.6s 一次
+      let period = mix(9.0, 2.6, stormInt);
+      let slot = floor(timeSec / period);
+      let localT = fract(timeSec / period) * period;
+      let seed = hash11(slot * 17.31 + 3.7);
+      let seed2 = hash11(slot * 43.17 + 11.2);
+      // 保持真实大自然的不规则落雷节奏，不做机械节拍器
+      let triggerProb = mix(0.55, 0.96, stormInt);
+      if (seed > triggerProb) {
+        return vec4f(0.0);
+      }
+      let startOff = seed2 * period * 0.52;
+      let age = localT - startOff;
+      if (age < 0.0 || age > 0.88) {
+        return vec4f(0.0);
+      }
+      // 拟真多重回击闪烁包络：主闪锐峰 + 0.16s 二次回击 + 可选三次余闪 + 云层余辉
+      let stroke1 = exp(-age * 11.5);
+      let dt2 = age - 0.17;
+      let stroke2 = 0.88 * exp(-dt2 * dt2 * 260.0);
+      let dt3 = age - 0.34;
+      let stroke3 = select(0.0, 0.52 * exp(-dt3 * dt3 * 220.0), seed2 > 0.45);
+      let afterglow = 0.28 * exp(-age * 3.8);
+      let env = clamp((stroke1 + stroke2 + stroke3 + afterglow) * mix(0.82, 1.32, stormInt), 0.0, 1.45);
+
+      // 避开左侧边栏盲区，将落雷方位落在可视开阔海面 [-0.36, +0.64]
+      let boltAz = -0.36 + hash11(slot * 71.9 + 5.3) * 1.00;
+      // 约 75% 为云对海锯齿分叉主闪电，25% 为云内片状隐闪（只点亮积雨云与海面反射）
+      let hasBolt = select(0.0, 1.0, hash11(slot * 29.3 + 1.9) < mix(0.65, 0.86, stormInt));
+      return vec4f(env, boltAz, hasBolt, seed + slot * 0.137);
+    }
+
+    // 渲染天际雷暴云内闪 + 锯齿分叉主闪电柱与双侧支电弧（精准适配可见海天仰角 [0, 0.20]）
+    fn oceanStormSky(rd: vec3f, storm: vec4f) -> vec3f {
+      let flash = storm.x;
+      if (flash <= 0.002 || rd.y < -0.015) {
+        return vec3f(0.0);
+      }
+      let boltAz = storm.y;
+      let hasBolt = storm.z;
+      let seed = storm.w;
+      let az = rd.x / max(rd.z, 0.2);
+      let el = max(rd.y, 0.0);
+
+      // 1) 积雨云底片状内闪（低空雷暴云层内部透出的冰蓝白电晕）
+      let cloudP = vec2f(az * 3.0 + seed * 3.1, el * 14.0);
+      let cloudDensity = noise(cloudP) * 0.62 + noise(cloudP * 2.3 + vec2f(1.7, -0.9)) * 0.38;
+      let cloudDist = length(vec2f((az - boltAz) * 1.35, (el - 0.115) * 6.2));
+      let sheetGlow = exp(-cloudDist * 2.15) * (0.48 + 0.90 * cloudDensity) * smoothstep(0.0, 0.032, el);
+      let horizonBounce = exp(-abs(az - boltAz) * 2.1) * exp(-el * 15.0) * 0.52;
+      var light = vec3f(0.56, 0.76, 1.05) * (sheetGlow * 0.92 + horizonBounce) * flash;
+
+      // 2) 云对海锯齿分叉主闪电（顶部隐于云底 el≈0.19，底部直落海平线后方并被 3D 涌浪自然遮挡）
+      if (hasBolt > 0.5 && abs(az - boltAz) < 0.30 && el < 0.24) {
+        let tilt = (hash11(seed * 31.7) - 0.5) * 0.34;
+        let topFade = smoothstep(0.215, 0.155, el);
+        let botFade = smoothstep(-0.008, 0.012, rd.y);
+        let mainX = boltAz + tilt * (0.16 - el) + boltJitter(el, seed);
+        let mainX2 = boltAz + tilt * (0.16 - (el + 0.004)) + boltJitter(el + 0.004, seed);
+        let mSlope = (mainX2 - mainX) * 250.0;
+        let dMain = abs(az - mainX) / sqrt(1.0 + min(mSlope * mSlope, 9.0));
+        let coreW = mix(0.0014, 0.0022, clamp(el * 5.0, 0.0, 1.0));
+        let core = exp(-dMain / coreW);
+        let halo = exp(-dMain / 0.015) * 0.52 + exp(-dMain / 0.062) * 0.18;
+        let boltVis = topFade * botFade;
+        light += (vec3f(1.0, 0.99, 1.0) * core * 3.4 + vec3f(0.52, 0.80, 1.05) * halo * 1.9) * boltVis * flash;
+
+        // 侧支分叉 1（中上部向一侧斜劈）
+        let b1Top = 0.095 + hash11(seed * 53.1) * 0.065;
+        let b1Bot = max(0.010, b1Top - (0.055 + hash11(seed * 67.3) * 0.055));
+        if (el < b1Top && el > b1Bot) {
+          let b1Dir = select(-1.0, 1.0, hash11(seed * 19.7) > 0.5);
+          let b1Base = boltAz + tilt * (0.16 - b1Top) + boltJitter(b1Top, seed);
+          let b1T = (b1Top - el) / max(b1Top - b1Bot, 0.008);
+          let b1X = b1Base + b1Dir * b1T * 0.095 + boltJitter(el * 1.45, seed + 4.2) * 0.52;
+          let b1X2 = b1Base + b1Dir * ((b1Top - (el + 0.004)) / max(b1Top - b1Bot, 0.008)) * 0.095 + boltJitter((el + 0.004) * 1.45, seed + 4.2) * 0.52;
+          let b1Slope = (b1X2 - b1X) * 250.0;
+          let dB1 = abs(az - b1X) / sqrt(1.0 + min(b1Slope * b1Slope, 9.0));
+          let b1Fade = (1.0 - b1T * 0.78) * smoothstep(b1Bot, b1Bot + 0.014, el);
+          let b1Core = exp(-dB1 / 0.0010);
+          let b1Halo = exp(-dB1 / 0.010) * 0.38;
+          light += (vec3f(0.96, 0.98, 1.0) * b1Core * 2.1 + vec3f(0.46, 0.76, 1.0) * b1Halo) * b1Fade * flash;
+        }
+
+        // 侧支分叉 2（中下部向另一侧分出细支）
+        let b2Top = 0.055 + hash11(seed * 89.3) * 0.055;
+        let b2Bot = max(0.006, b2Top - 0.048);
+        if (el < b2Top && el > b2Bot) {
+          let b2Dir = select(1.0, -1.0, hash11(seed * 19.7) > 0.5);
+          let b2Base = boltAz + tilt * (0.16 - b2Top) + boltJitter(b2Top, seed);
+          let b2T = (b2Top - el) / max(b2Top - b2Bot, 0.008);
+          let b2X = b2Base + b2Dir * b2T * 0.072 + boltJitter(el * 1.75, seed + 9.1) * 0.42;
+          let b2X2 = b2Base + b2Dir * ((b2Top - (el + 0.004)) / max(b2Top - b2Bot, 0.008)) * 0.072 + boltJitter((el + 0.004) * 1.75, seed + 9.1) * 0.42;
+          let b2Slope = (b2X2 - b2X) * 250.0;
+          let dB2 = abs(az - b2X) / sqrt(1.0 + min(b2Slope * b2Slope, 9.0));
+          let b2Fade = (1.0 - b2T * 0.82) * smoothstep(b2Bot, b2Bot + 0.012, el);
+          let b2Core = exp(-dB2 / 0.00085);
+          let b2Halo = exp(-dB2 / 0.0085) * 0.32;
+          light += (vec3f(0.94, 0.97, 1.0) * b2Core * 1.65 + vec3f(0.45, 0.74, 1.0) * b2Halo) * b2Fade * flash;
+        }
+      }
+
+      return light;
+    }
+
     @fragment
     fn fs(v: VsOut) -> @location(0) vec4f {
       let uv = v.uv;
@@ -1621,6 +1750,8 @@
       let waveNorm = clamp(u.extra0, 0.08, 1.0);
       // 日光曲线重映射：>= 55% 为纯粹清冷深海（零夕阳褐调混色），0~50% 丝滑过渡至暖金黄昏
       let dayMix = smoothstep(0.16, 0.56, clamp(u.extra1, 0.0, 1.0));
+      let stormInt = clamp(u.extra2, 0.0, 1.0);
+      let storm = oceanStormState(u.time, stormInt);
       let ampScale = 0.42 + waveNorm * (0.45 + 0.95 * waveNorm);
 
       let sunElev = mix(0.08, 0.58, dayMix);
@@ -1635,7 +1766,11 @@
       let rawRd = normalize(vec3f(p.x * 1.08, p.y * 1.08, 1.48));
       let rd = normalize(vec3f(rawRd.x, rawRd.y * cp + rawRd.z * sp, -rawRd.y * sp + rawRd.z * cp));
 
-      let skyCol = seaSkyFast(rd, sunDir, dayMix);
+      // 雷暴强度高时略压低天幕明度，烘托乌云压顶的厚重氛围，让电光划破天际更具层次
+      let stormMood = mix(1.0, 0.80, smoothstep(0.45, 1.0, stormInt));
+      let skyBase = seaSkyFast(rd, sunDir, dayMix) * stormMood;
+      let skyFlash = oceanStormSky(rd, storm);
+      let skyCol = skyBase + skyFlash;
       var col = skyCol;
 
       if (rd.y < 0.035) {
@@ -1679,7 +1814,12 @@
           let fresnel = clamp(0.04 + 0.64 * omv2 * omv2, 0.04, 0.68);
 
           let reflDir = reflect(rd, normal);
-          let reflCol = seaSkyFast(vec3f(reflDir.x, max(reflDir.y, 0.02), reflDir.z), sunDir, dayMix) * mix(1.18, 1.32, dayMix);
+          let reflRay = vec3f(reflDir.x, max(reflDir.y, 0.02), reflDir.z);
+          var reflCol = seaSkyFast(reflRay, sunDir, dayMix) * stormMood * mix(1.18, 1.32, dayMix);
+          if (storm.x > 0.002) {
+            // 碎浪镜面同步映出雷暴云闪与垂直闪电柱的破碎水光倒影
+            reflCol += oceanStormSky(reflRay, storm) * 0.72;
+          }
 
           // 正宗深海青蓝基调 + 碎浪次表面散射（波谷深邃墨青，浪脊泛出清冽灰青色）
           let seaBase  = mix(vec3f(0.010, 0.024, 0.038), vec3f(0.009, 0.036, 0.048), dayMix);
@@ -1703,6 +1843,18 @@
           let fxBoost = 1.0 + u.fxFlag * 0.38;
           water += specTint * (nh64 * mix(1.8, 0.16, dayMix) * fxBoost + nh16 * mix(0.22, 0.04, dayMix));
 
+          // 闪电发生瞬间，碎浪迎电面同步爆发冰蓝银高光与海面瞬时漫射照明
+          if (storm.x > 0.002) {
+            let boltDir = normalize(vec3f(storm.y, 0.14, 1.0));
+            let bHalf = normalize(boltDir + viewDir);
+            let bnh = max(dot(normal, bHalf), 0.0);
+            let bnh4 = bnh * bnh * bnh * bnh;
+            let bnh16 = bnh4 * bnh4 * bnh4 * bnh4;
+            let bnh64 = bnh16 * bnh16 * bnh16 * bnh16;
+            let bDiff = max(dot(normal, boltDir), 0.0);
+            water += vec3f(0.56, 0.78, 1.0) * (bnh64 * 1.45 + bnh16 * 0.30 + bDiff * 0.095) * storm.x;
+          }
+
           // 浪尖细腻碎沫微粒（自然点缀在陡峭波峰，增强海水真实精细感）
           let slope = clamp(1.0 - normal.y, 0.0, 1.0);
           let foamMask = smoothstep(0.28 - waveNorm * 0.14, 0.62 - waveNorm * 0.12, slope * 1.65 + max(hitPos.y, 0.0) * 0.22)
@@ -1711,9 +1863,9 @@
           let foamCol = mix(vec3f(0.78, 0.68, 0.60), vec3f(0.56, 0.72, 0.76), dayMix);
           water = mix(water, foamCol, clamp(foamMask * 0.42, 0.0, 0.45));
 
-          // 柔和远景海雾，令远海涌浪丘陵自然隐入天幕
+          // 柔和远景海雾，令远海涌浪丘陵自然隐入天幕（同步承载电光雾散）
           let fog = 1.0 - exp(-dist * dist * 0.00014);
-          col = mix(water, skyCol, clamp(fog, 0.0, 1.0));
+          col = mix(water, skyBase + skyFlash * 0.85, clamp(fog, 0.0, 1.0));
         }
       }
 
@@ -3177,12 +3329,13 @@
     }
   }, 450);
 
+  let cachedMediaRects = [];
+  let lastMediaScanAt = 0;
+
   function renderFxOverlay() {
     if (!fxCtx) return;
-    const showConstellation = state.constellation && state.scene !== "opensea";
-    const showParticles = state.ambientParticles && state.scene !== "opensea";
     const needDraw =
-      sparks.length > 0 || ripples.length > 0 || cursorTrail.length > 0 || showConstellation || showParticles;
+      sparks.length > 0 || ripples.length > 0 || cursorTrail.length > 0 || state.constellation || state.ambientParticles;
     if (!needDraw) {
       if (fxCanvas.dataset.dirty === "1") {
         fxCtx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
@@ -3222,8 +3375,8 @@
       }
     }
 
-    // 2. 漂浮星尘与光标引力星座连线（远海场景保持海面纯净，不叠浮空星点）
-    if (state.constellation && state.scene !== "opensea") {
+    // 2. 漂浮星尘与光标引力星座连线（全场景自由开关，零 shadowBlur 双层圆绘制保持低开销）
+    if (state.constellation) {
       const w = fxCanvas.width;
       const h = fxCanvas.height;
       const nearNodes = [];
@@ -3313,12 +3466,14 @@
       fxCtx.globalAlpha = 1;
     }
 
-    // 2.5 场景专属飘浮微粒（远海场景保持写实海面纯净，不叠浮空光斑）
-    if (state.ambientParticles && state.scene !== "opensea") {
+    // 2.5 场景专属飘浮微粒（远海专属细微海雾微沫 / 雷暴斜向轻海雨；其他场景为花瓣/雪花/萤火/金箔等）
+    if (state.ambientParticles) {
       const w = fxCanvas.width;
       const h = fxCanvas.height;
       const nowSec = performance.now() * 0.001;
       const sc = state.scene;
+      const isSeaMist = sc === "opensea";
+      const isSeaStorm = isSeaMist && Number(state.oceanLightning) >= 50;
       const isFalling = sc === "sakura" || sc === "snowfall";
       const isRising = sc === "ember" || sc === "dune" || sc === "changan" || sc === "bamboo";
       const isPetal = sc === "sakura";
@@ -3329,7 +3484,13 @@
       for (let i = 0; i < driftMotes.length; i += 1) {
         const m = driftMotes[i];
         const sway = Math.sin(nowSec * 0.8 + m.phase) * 0.45;
-        if (isFalling) {
+        if (isSeaStorm) {
+          m.x += 1.65 * m.speed;
+          m.y += 4.2 * m.speed;
+        } else if (isSeaMist) {
+          m.x += 0.48 * m.speed + sway * 0.3;
+          m.y += Math.cos(nowSec * 0.55 + m.phase) * 0.16 + 0.12 * m.speed;
+        } else if (isFalling) {
           m.x += (isPetal ? 0.55 : 0.25) * m.speed + sway * 0.6;
           m.y += (isSnow ? 0.85 : 0.68) * m.speed;
         } else if (isRising) {
@@ -3341,13 +3502,35 @@
         }
         m.rot += 0.015 * m.speed;
 
-        if (m.x < -12) m.x = w + 10;
-        if (m.x > w + 12) m.x = -10;
-        if (m.y < -12) m.y = h + 10;
-        if (m.y > h + 12) m.y = -10;
+        if (m.x < -14) m.x = w + 12;
+        if (m.x > w + 14) m.x = -12;
+        if (m.y < -14) m.y = h + 12;
+        if (m.y > h + 14) m.y = -12;
 
         const blink = isFirefly ? 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(nowSec * 2.1 + m.phase)) : 0.72;
-        if (isPetal) {
+        if (isSeaStorm) {
+          // 远海雷暴态：细腻斜向海风微雨丝，与海上闪电呼应
+          const len = 7 + m.size * 3.2;
+          fxCtx.strokeStyle = i % 2 === 0 ? "#c8e6ee" : "#9fd0dc";
+          fxCtx.globalAlpha = 0.22 + (m.speed - 0.35) * 0.18;
+          fxCtx.lineWidth = 0.9;
+          fxCtx.beginPath();
+          fxCtx.moveTo(m.x, m.y);
+          fxCtx.lineTo(m.x + len * 0.36, m.y + len);
+          fxCtx.stroke();
+        } else if (isSeaMist) {
+          // 远海常态：极细微海风微沫与薄雾水珠（摒弃违和的大圆荧光斑）
+          const r = Math.max(0.9, m.size * 0.44);
+          fxCtx.fillStyle = i % 2 === 0 ? "#cde8eb" : "#95cfd6";
+          fxCtx.globalAlpha = 0.10;
+          fxCtx.beginPath();
+          fxCtx.arc(m.x, m.y, r * 2.1, 0, Math.PI * 2);
+          fxCtx.fill();
+          fxCtx.globalAlpha = 0.38;
+          fxCtx.beginPath();
+          fxCtx.arc(m.x, m.y, r, 0, Math.PI * 2);
+          fxCtx.fill();
+        } else if (isPetal) {
           fxCtx.save();
           fxCtx.translate(m.x, m.y);
           fxCtx.rotate(m.rot);
@@ -3383,18 +3566,28 @@
       fxCtx.globalAlpha = 1;
     }
 
-    // 避让聊天与预览中的图片/视频区域，防止星尘或氛围微粒覆盖在图片画面上干扰观图
-    if (showConstellation || showParticles) {
-      const w = fxCanvas.width;
-      const h = fxCanvas.height;
-      const mediaEls = document.querySelectorAll(
-        '[data-main-content-body] img, [data-side-panel-body] img, [role="dialog"] img, [data-main-content-body] video, [data-side-panel-body] video'
-      );
-      for (let i = 0; i < mediaEls.length; i += 1) {
-        const r = mediaEls[i].getBoundingClientRect();
-        if (r.width >= 80 && r.height >= 60 && r.bottom > 0 && r.top < h && r.right > 0 && r.left < w) {
-          fxCtx.clearRect(r.left, r.top, r.width, r.height);
+    // 避让聊天与预览中的图片/视频区域（每 350ms 缓存一次矩形，避免每帧强制 DOM 回流）
+    if (state.constellation || state.ambientParticles) {
+      const nowMs = performance.now();
+      if (nowMs - lastMediaScanAt > 350) {
+        lastMediaScanAt = nowMs;
+        const w = fxCanvas.width;
+        const h = fxCanvas.height;
+        const nextRects = [];
+        const mediaEls = document.querySelectorAll(
+          '[data-main-content-body] img, [data-side-panel-body] img, [role="dialog"] img, [data-main-content-body] video, [data-side-panel-body] video'
+        );
+        for (let i = 0; i < mediaEls.length; i += 1) {
+          const r = mediaEls[i].getBoundingClientRect();
+          if (r.width >= 80 && r.height >= 60 && r.bottom > 0 && r.top < h && r.right > 0 && r.left < w) {
+            nextRects.push([r.left, r.top, r.width, r.height]);
+          }
         }
+        cachedMediaRects = nextRects;
+      }
+      for (let i = 0; i < cachedMediaRects.length; i += 1) {
+        const mr = cachedMediaRects[i];
+        fxCtx.clearRect(mr[0], mr[1], mr[2], mr[3]);
       }
     }
 
@@ -3585,6 +3778,7 @@
                   <button type="button" class="agy-mini-btn" id="agy-ocean-calm">01 平静</button>
                   <button type="button" class="agy-mini-btn" id="agy-ocean-sunset">02 夕阳</button>
                   <button type="button" class="agy-mini-btn" id="agy-ocean-high">03 高海况</button>
+                  <button type="button" class="agy-mini-btn" id="agy-ocean-storm">04 雷暴</button>
                 </div>
                 <label class="agy-slider-row">
                   <span>波浪大小</span>
@@ -3595,6 +3789,11 @@
                   <span>日光时刻</span>
                   <input type="range" id="agy-sl-daylight" min="0" max="100" step="2" value="${state.oceanDaylight}" />
                   <em id="agy-val-daylight">${state.oceanDaylight < 35 ? "黄昏" : state.oceanDaylight < 65 ? "金色" : "午后"}</em>
+                </label>
+                <label class="agy-slider-row">
+                  <span>海上闪电</span>
+                  <input type="range" id="agy-sl-lightning" min="0" max="100" step="5" value="${state.oceanLightning}" />
+                  <em id="agy-val-lightning">${state.oceanLightning <= 0 ? "关" : state.oceanLightning < 35 ? "远雷" : state.oceanLightning < 70 ? "阵雷" : "风暴"}</em>
                 </label>
               </div>
             </div>
@@ -3768,8 +3967,15 @@
         activeTab: keepTab,
         activeWallpaperId: keepWpId,
         sceneFxMap: {},
+        openseaFxCustom: false,
+        nonOceanFx: null,
         panelOpen: true,
       });
+      if (state.scene === "opensea") {
+        state.nonOceanFx = { p: DEFAULT_STATE.ambientParticles, c: DEFAULT_STATE.constellation };
+        state.ambientParticles = false;
+        state.constellation = false;
+      }
       cursorTrail.length = 0;
 
       // 同步面板内所有滑块、复选框与下拉框
@@ -3788,7 +3994,10 @@
       setSlider("#agy-sl-daylight", "#agy-val-daylight", state.oceanDaylight, (v) =>
         v < 35 ? "黄昏" : v < 65 ? "金色" : "午后"
       );
-      root.querySelectorAll(".agy-ocean-presets .agy-mini-btn").forEach((b) => b.classList.remove("primary"));
+      setSlider("#agy-sl-lightning", "#agy-val-lightning", state.oceanLightning, (v) =>
+        v <= 0 ? "关" : v < 35 ? "远雷" : v < 70 ? "阵雷" : "风暴"
+      );
+      syncOceanPresetHighlight();
 
       const setCb = (id, checked) => {
         const cb = root.querySelector(id);
@@ -3868,8 +4077,23 @@
 
     root.querySelectorAll(".agy-scene-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
+        const prevScene = state.scene;
         const nextScene = btn.getAttribute("data-scene-id");
-        const changed = nextScene !== state.scene;
+        const changed = nextScene !== prevScene;
+        if (changed) {
+          if (nextScene === "opensea" && !state.openseaFxCustom) {
+            state.nonOceanFx = { p: state.ambientParticles, c: state.constellation };
+            state.ambientParticles = false;
+            state.constellation = false;
+          } else if (prevScene === "opensea" && nextScene !== "opensea" && !state.openseaFxCustom && state.nonOceanFx) {
+            state.ambientParticles = Boolean(state.nonOceanFx.p);
+            state.constellation = Boolean(state.nonOceanFx.c);
+          }
+          const cbP = root.querySelector("#agy-fx-particles");
+          const cbC = root.querySelector("#agy-fx-constellation");
+          if (cbP) cbP.checked = Boolean(state.ambientParticles);
+          if (cbC) cbC.checked = Boolean(state.constellation);
+        }
         state.scene = nextScene;
         if (changed) triggerSceneMorph();
         applyStateToDOM();
@@ -3938,29 +4162,38 @@
       saveState();
     });
 
-    // 远海海平线专属「潮汐实验台」控件（平静 / 夕阳 / 高海况预设 + 波浪大小 + 日光时刻）
+    // 远海海平线专属「潮汐实验台」控件（平静 / 夕阳 / 高海况 / 雷暴预设 + 波浪大小 + 日光时刻 + 海上闪电）
     const slWave = root.querySelector("#agy-sl-wave");
     const valWave = root.querySelector("#agy-val-wave");
     const slDay = root.querySelector("#agy-sl-daylight");
     const valDay = root.querySelector("#agy-val-daylight");
+    const slLight = root.querySelector("#agy-sl-lightning");
+    const valLight = root.querySelector("#agy-val-lightning");
     const btnCalm = root.querySelector("#agy-ocean-calm");
     const btnSunset = root.querySelector("#agy-ocean-sunset");
     const btnHigh = root.querySelector("#agy-ocean-high");
+    const btnStorm = root.querySelector("#agy-ocean-storm");
     const fmtDaylight = (v) => (v < 35 ? "黄昏" : v < 65 ? "金色" : "午后");
+    const fmtLightning = (v) => (v <= 0 ? "关" : v < 35 ? "远雷" : v < 70 ? "阵雷" : "风暴");
     const syncOceanPresetHighlight = () => {
       const w = Number(state.oceanWave);
       const d = Number(state.oceanDaylight);
-      if (btnCalm) btnCalm.classList.toggle("primary", w <= 26 && d >= 55);
-      if (btnSunset) btnSunset.classList.toggle("primary", d < 38);
-      if (btnHigh) btnHigh.classList.toggle("primary", w >= 72 && d >= 38);
+      const l = Number(state.oceanLightning);
+      if (btnCalm) btnCalm.classList.toggle("primary", w <= 26 && d >= 55 && l < 65);
+      if (btnSunset) btnSunset.classList.toggle("primary", d < 38 && l < 60);
+      if (btnHigh) btnHigh.classList.toggle("primary", w >= 70 && d >= 38 && l < 65);
+      if (btnStorm) btnStorm.classList.toggle("primary", l >= 65);
     };
-    const applyOceanPreset = (wave, daylight) => {
+    const applyOceanPreset = (wave, daylight, lightning) => {
       state.oceanWave = wave;
       state.oceanDaylight = daylight;
+      state.oceanLightning = lightning;
       if (slWave) slWave.value = String(wave);
       if (valWave) valWave.textContent = String(wave);
       if (slDay) slDay.value = String(daylight);
       if (valDay) valDay.textContent = fmtDaylight(daylight);
+      if (slLight) slLight.value = String(lightning);
+      if (valLight) valLight.textContent = fmtLightning(lightning);
       syncOceanPresetHighlight();
       applyStateToDOM();
       saveState();
@@ -3978,9 +4211,16 @@
       applyStateToDOM();
       saveState();
     });
-    btnCalm.addEventListener("click", () => applyOceanPreset(18, 78));
-    btnSunset.addEventListener("click", () => applyOceanPreset(44, 14));
-    btnHigh.addEventListener("click", () => applyOceanPreset(88, 72));
+    slLight.addEventListener("input", () => {
+      state.oceanLightning = Number(slLight.value);
+      valLight.textContent = fmtLightning(state.oceanLightning);
+      syncOceanPresetHighlight();
+      saveState();
+    });
+    btnCalm.addEventListener("click", () => applyOceanPreset(18, 78, 35));
+    btnSunset.addEventListener("click", () => applyOceanPreset(44, 14, 0));
+    btnHigh.addEventListener("click", () => applyOceanPreset(82, 72, 25));
+    btnStorm.addEventListener("click", () => applyOceanPreset(86, 66, 85));
     syncOceanPresetHighlight();
     root.querySelector("#agy-fx-aipulse").addEventListener("change", (e) => {
       state.aiPulse = e.target.checked;
@@ -3999,6 +4239,7 @@
     });
     root.querySelector("#agy-fx-particles").addEventListener("change", (e) => {
       state.ambientParticles = e.target.checked;
+      if (state.scene === "opensea") state.openseaFxCustom = true;
       saveState();
     });
     root.querySelector("#agy-fx-sparks").addEventListener("change", (e) => {
@@ -4016,6 +4257,7 @@
     });
     root.querySelector("#agy-fx-constellation").addEventListener("change", (e) => {
       state.constellation = e.target.checked;
+      if (state.scene === "opensea") state.openseaFxCustom = true;
       saveState();
     });
     root.querySelector("#agy-fx-chime").addEventListener("change", (e) => {
@@ -4215,11 +4457,12 @@
       uniformData[5] = isSceneFxEnabled(state.scene) ? 1.0 : 0.0;
       uniformData[6] = aiBusySmooth;
       uniformData[7] = dayTime;
-      const oceanWaveVal = Number.isFinite(Number(state.oceanWave)) ? Number(state.oceanWave) : 34;
-      const oceanDayVal = Number.isFinite(Number(state.oceanDaylight)) ? Number(state.oceanDaylight) : 62;
+      const oceanWaveVal = Number.isFinite(Number(state.oceanWave)) ? Number(state.oceanWave) : 18;
+      const oceanDayVal = Number.isFinite(Number(state.oceanDaylight)) ? Number(state.oceanDaylight) : 78;
+      const oceanLightVal = Number.isFinite(Number(state.oceanLightning)) ? Number(state.oceanLightning) : 35;
       uniformData[8] = oceanWaveVal / 100;
       uniformData[9] = oceanDayVal / 100;
-      uniformData[10] = 0.0;
+      uniformData[10] = oceanLightVal / 100;
       uniformData[11] = 0.0;
       device.queue.writeBuffer(uniformBuffer, 0, uniformData);
 

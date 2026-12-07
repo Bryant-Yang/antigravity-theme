@@ -1982,18 +1982,22 @@ html[data-zen-mode="on"] [data-testid="sidebar-split"] > :first-child {
 
 #agy-theme-studio-root .agy-ocean-presets {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 5px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
 }
 
 #agy-theme-studio-root .agy-ocean-presets .agy-mini-btn {
   padding: 5px 2px;
   text-align: center;
-  font-size: 11px;
+  font-size: 10.5px;
 }
 
 #agy-theme-studio-root #agy-sl-daylight {
   accent-color: #ff9b7c;
+}
+
+#agy-theme-studio-root #agy-sl-lightning {
+  accent-color: #7dd3fc;
 }
 
 #agy-theme-studio-root #agy-accent-picker {
