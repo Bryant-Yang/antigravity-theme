@@ -744,8 +744,8 @@ html[data-cosmic-bg="on"][data-scene="cyberrain"] [data-testid="sidebar-split"] 
 html[data-cosmic-bg="on"] [data-main-content-body],
 html[data-cosmic-bg="on"] [data-side-panel-body] {
   background-color: rgba(7, 10, 24, var(--studio-main-alpha, 0.32)) !important;
-  backdrop-filter: blur(var(--studio-main-blur, 0px)) !important;
-  -webkit-backdrop-filter: blur(var(--studio-main-blur, 0px)) !important;
+  backdrop-filter: var(--studio-main-blur-filter, none) !important;
+  -webkit-backdrop-filter: var(--studio-main-blur-filter, none) !important;
 }
 
 html[data-cosmic-bg="on"] [data-side-panel-body] .bg-background,
@@ -1449,12 +1449,10 @@ html[data-cosmic-bg="on"] [class*="settings" i] {
 
 @keyframes agy-ai-breathe {
   0%, 100% {
-    opacity: 0.72;
-    filter: drop-shadow(0 0 8px color-mix(in srgb, var(--primary) 55%, transparent));
+    opacity: 0.68;
   }
   50% {
     opacity: 1;
-    filter: drop-shadow(0 0 18px color-mix(in srgb, var(--primary) 85%, transparent));
   }
 }
 
@@ -1483,6 +1481,8 @@ html[data-ai-pulse-enabled="on"][data-ai-busy="true"] [data-testid="agent-input-
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
+  filter: drop-shadow(0 0 10px color-mix(in srgb, var(--primary) 68%, transparent));
+  will-change: opacity;
   animation:
     agy-ai-orbit 2.8s linear infinite,
     agy-ai-breathe 2.2s ease-in-out infinite;
@@ -2082,7 +2082,7 @@ html[data-cosmic-bg="on"][data-scene="wallpaper"][data-adaptive-comfort="on"] #a
   transition: filter 0.6s ease;
 }
 
-/* 主对话区柔光阅读通道：中间文字区温和托底，四周保持壁纸通透，模糊度完全交由「画面模糊」滑块控制（默认 0px 锐利清晰） */
+/* 主对话区柔光阅读通道：中间文字区温和托底，四周保持壁纸通透，0px 时彻底关闭 backdrop-filter 避免全屏 GPU 拷贝 */
 html[data-cosmic-bg="on"][data-adaptive-comfort="on"]:not([data-light-surface="on"]) [data-main-content-body] {
   background: linear-gradient(
     90deg,
@@ -2091,16 +2091,16 @@ html[data-cosmic-bg="on"][data-adaptive-comfort="on"]:not([data-light-surface="o
     rgba(6, 10, 20, var(--studio-adaptive-scrim, 0.42)) 86%,
     rgba(6, 10, 20, calc(var(--studio-adaptive-scrim, 0.42) * 0.58)) 100%
   ) !important;
-  backdrop-filter: blur(var(--studio-main-blur, 0px)) !important;
-  -webkit-backdrop-filter: blur(var(--studio-main-blur, 0px)) !important;
+  backdrop-filter: var(--studio-main-blur-filter, none) !important;
+  -webkit-backdrop-filter: var(--studio-main-blur-filter, none) !important;
   transition: background 0.65s ease !important;
 }
 
 /* 右侧辅助面板同步自适应托底与用户可控模糊 */
 html[data-cosmic-bg="on"][data-adaptive-comfort="on"]:not([data-light-surface="on"]) [data-side-panel-body] {
   background-color: rgba(8, 12, 24, var(--studio-adaptive-scrim, 0.44)) !important;
-  backdrop-filter: blur(var(--studio-main-blur, 0px)) !important;
-  -webkit-backdrop-filter: blur(var(--studio-main-blur, 0px)) !important;
+  backdrop-filter: var(--studio-main-blur-filter, none) !important;
+  -webkit-backdrop-filter: var(--studio-main-blur-filter, none) !important;
   transition: background-color 0.65s ease !important;
 }
 
@@ -2116,14 +2116,12 @@ html[data-cosmic-bg="on"][data-adaptive-comfort="on"]:not([data-light-surface="o
   text-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.56), 0 0 10px rgba(0, 0, 0, 0.24);
 }
 
-/* 文件变更条、工具卡片、行内代码胶囊：升级为高对比磨砂玻璃铭牌 */
+/* 文件变更条、工具卡片、表格：高对比半透深色玻璃铭牌（去掉滚动画布内 15+ 层堆叠 backdrop-filter，大幅提升滚动与全局帧率） */
 html[data-cosmic-bg="on"][data-adaptive-comfort="on"]:not([data-light-surface="on"]) [data-main-content-body] .bg-card,
 html[data-cosmic-bg="on"][data-adaptive-comfort="on"]:not([data-light-surface="on"]) [data-main-content-body] .border.rounded-lg,
 html[data-cosmic-bg="on"][data-adaptive-comfort="on"]:not([data-light-surface="on"]) [data-main-content-body] .border.rounded-xl {
-  background-color: rgba(10, 14, 26, var(--studio-chip-alpha, 0.62)) !important;
+  background-color: rgba(10, 15, 26, max(0.68, var(--studio-chip-alpha, 0.62))) !important;
   border-color: rgba(255, 255, 255, 0.16) !important;
-  backdrop-filter: blur(14px) !important;
-  -webkit-backdrop-filter: blur(14px) !important;
 }
 
 html[data-cosmic-bg="on"][data-adaptive-comfort="on"]:not([data-light-surface="on"]) code:not(pre code) {
@@ -2376,19 +2374,24 @@ html[data-cosmic-bg="on"][data-light-surface="on"] [data-tiling-pane]:has(img):n
   animation: agy-copy-toast-anim 920ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-/* 19.5 光标环境柔光灯（Ambient Cursor Halo）：极低饱和度漫射阅读照明 */
+/* 19.5 光标环境柔光灯（Ambient Cursor Halo）：GPU transform 合成层跟随，零根节点样式重算与重绘 */
 #agy-cursor-halo {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  width: 560px;
+  height: 560px;
   z-index: 2147481900;
   pointer-events: none;
   opacity: 0;
+  transform: translate3d(-999px, -999px, 0);
+  will-change: transform;
   transition: opacity 280ms ease;
   background: radial-gradient(
-    280px circle at var(--cursor-x, -500px) var(--cursor-y, -500px),
+    closest-side,
     color-mix(in srgb, var(--primary) 13%, transparent) 0%,
-    color-mix(in srgb, var(--primary) 4%, transparent) 44%,
-    transparent 74%
+    color-mix(in srgb, var(--primary) 4%, transparent) 55%,
+    transparent 100%
   );
 }
 
@@ -2398,9 +2401,9 @@ html[data-cursor-halo="on"] #agy-cursor-halo {
 
 html[data-cursor-halo="on"][data-light-surface="on"] #agy-cursor-halo {
   background: radial-gradient(
-    260px circle at var(--cursor-x, -500px) var(--cursor-y, -500px),
+    closest-side,
     color-mix(in srgb, var(--primary) 10%, transparent) 0%,
-    transparent 70%
+    transparent 100%
   );
 }
 
