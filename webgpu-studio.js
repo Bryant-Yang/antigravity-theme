@@ -1538,85 +1538,129 @@
     }
   `;
 
-  // (20) 远海海平线（Open Sea Horizon · 3D 远海涌浪丘陵 + 多向锐脊碎浪微纹 + 潮汐实验台）
+  // (20) 远海海平线（Open Sea Horizon · 真实尺度 3D 涌浪 + JONSWAP 域拖拽液态波鳞 + 能量守恒水光 + 拟真海上闪电）
   const SHADER_OPENSEA = WGSL_COMMON + /* wgsl */ `
-    // 单阶锐脊交叉碎浪核（无 pow）：产生真实大洋菱形交错的细密波鳞与锐利浪脊，而非平行条纹或光滑塑料
-    fn seaOctave(uv: vec2f) -> f32 {
-      let n = noise(uv);
-      let p = uv + vec2f(n, n);
-      let ax = 1.0 - abs(sin(p.x));
-      let ay = 1.0 - abs(sin(p.y));
-      let cx = abs(cos(p.x));
-      let cy = abs(cos(p.y));
-      let wx = mix(ax, cx, ax);
-      let wy = mix(ay, cy, ay);
-      let v = 1.0 - sqrt(max(wx * wy, 0.0001));
-      return v * v * v;
-    }
+    // 短峰弯曲波群 + 物理域拖拽海浪高度场（彻底消除平行长波交叉产生的菱形格子味）：
+    // 每阶波脊沿垂直方向做双无理频相位弯曲（bend）与波群包络调制（packet），使平海也呈自然短峰流动水纹
+    fn waveHeight(pos_in: vec2f, iters: i32, t: f32, waveNorm: f32, freqCap: f32) -> f32 {
+      var p = pos_in;
+      let dragScale = mix(0.28, 0.44, waveNorm);
+      // 波浪越大，主涌浪波长越宏大（频率从 0.62 降至 0.19），真正呈现大洋涌浪体量变化
+      var freq = mix(0.62, 0.19, waveNorm);
+      var speed = mix(0.85, 1.55, waveNorm);
+      var weight = 1.0;
+      var sumVal = 0.0;
+      var sumW = 0.0;
 
-    // 宏观 3D 海面高度（3 阶旋转叠加，供光线步进勾勒地平线上真实起伏的远海大涌浪剪影）
-    fn seaMap(pos: vec3f, t: f32, ampScale: f32) -> f32 {
-      var freq = 0.14;
-      var amp = 0.72 * ampScale;
-      var uv = vec2f(pos.x * 0.72, pos.z);
-      var h = 0.0;
-      let octM = mat2x2f(1.6, 1.2, -1.2, 1.6);
-      for (var i = 0; i < 3; i = i + 1) {
-        let d = seaOctave((uv + vec2f(t, t * 0.65)) * freq)
-              + seaOctave((uv - vec2f(t * 0.7, t * 0.9)) * freq);
-        h += d * amp;
-        uv = octM * uv;
-        freq *= 1.92;
-        amp *= 0.24;
+      for (var i = 0; i < iters; i = i + 1) {
+        if (i >= 6 && freq > freqCap) { break; }
+        let fi = f32(i);
+        // JONSWAP 风锥角分布：主涌浪收敛在主风向 ±22°，微浪逐阶自然散开
+        let hDir = hash11(fi * 19.37 + 1.13) * 2.0 - 1.0;
+        let spread = mix(0.36, 1.16, clamp(fi / 14.0, 0.0, 1.0));
+        let ang = 0.14 + hDir * spread;
+        let dir = vec2f(sin(ang), cos(ang));
+        let perp = vec2f(-dir.y, dir.x);
+        let phOff = hash11(fi * 53.71 + 7.9) * 6.283185;
+
+        // 核心去格子项：沿波脊横向做双无理频弯曲与短峰波群包络，彻底打碎平面波正交网格！
+        let tr = dot(p, perp) * freq;
+        let bend = sin(tr * 0.31 + t * 0.21 + phOff * 1.73) * 1.25
+                 + sin(tr * 0.67 - t * 0.15 + phOff * 3.11) * 0.55;
+        let packet = 0.62 + 0.38 * sin(tr * 0.23 - t * 0.13 + phOff * 2.37);
+
+        let ph = dot(p, dir) * freq + bend + t * speed + phOff;
+        let w = exp(sin(ph) - 1.0) * packet;
+        let dw = -w * cos(ph);
+        // 流体域拖拽：微浪自然聚拢在涌浪迎风坡，波谷丝滑流动
+        p += dir * (dw * weight * dragScale);
+        sumVal += w * weight;
+        sumW += weight;
+        if (i == 3) {
+          freq = max(freq * 1.46, 0.98);
+          weight *= mix(0.76, 0.48, waveNorm);
+        } else {
+          freq *= 1.19;
+          weight *= 0.815;
+        }
+        speed *= 1.06;
       }
-      return pos.y - h;
+      return sumVal / max(sumW, 0.001);
     }
 
-    // 高解析海面微纹高度（5 阶旋转叠加，造就近中景数以万计细密清晰的深海碎浪波鳞）
-    fn seaMapDetailed(pos: vec3f, t: f32, ampScale: f32) -> f32 {
-      var freq = 0.14;
-      var amp = 0.72 * ampScale;
-      var uv = vec2f(pos.x * 0.72, pos.z);
-      var h = 0.0;
-      let octM = mat2x2f(1.6, 1.2, -1.2, 1.6);
-      for (var i = 0; i < 5; i = i + 1) {
-        let d = seaOctave((uv + vec2f(t, t * 0.65)) * freq)
-              + seaOctave((uv - vec2f(t * 0.7, t * 0.9)) * freq);
-        h += d * amp;
-        uv = octM * uv;
-        freq *= 1.94;
-        amp *= 0.28;
+    // 高精度 14 步紧致包围层 3D 海面求交（y ∈ [0, waveDepth]）：大浪零穿透、零平底灰块伪影
+    fn traceOceanSlab(ro: vec3f, rd: vec3f, waveDepth: f32, t: f32, waveNorm: f32) -> f32 {
+      let maxD = 260.0;
+      let invNegY = 1.0 / max(-rd.y, 0.0015);
+      let tHi = max(0.6, (ro.y - waveDepth) * invNegY);
+      if (tHi >= maxD) {
+        return -1.0;
       }
-      return pos.y - h;
+      let tLo = min(maxD, ro.y * invNegY);
+      let span = max(tLo - tHi, 0.05);
+      let stepT = span / 14.0;
+      var prevT = tHi;
+      for (var i = 1; i <= 14; i = i + 1) {
+        let curT = tHi + stepT * f32(i);
+        let pos = ro + rd * curT;
+        let h = waveHeight(pos.xz, 7, t, waveNorm, 6.0) * waveDepth;
+        if (pos.y <= h) {
+          var a = prevT;
+          var b = curT;
+          for (var j = 0; j < 5; j = j + 1) {
+            let mid = 0.5 * (a + b);
+            let mp = ro + rd * mid;
+            let mh = waveHeight(mp.xz, 7, t, waveNorm, 6.0) * waveDepth;
+            if (mp.y <= mh) {
+              b = mid;
+            } else {
+              a = mid;
+            }
+          }
+          return 0.5 * (a + b);
+        }
+        prevT = curT;
+      }
+      // 若光线滑过所有涌浪峰顶直抵远方，则按远天处理，绝不强制拍平到 y=0 地面！
+      return -1.0;
     }
 
-    // 距离自适应中心法线：近景保持锐利微米级碎浪，远景自动平滑抗锯齿零闪烁
-    fn seaNormal(pos: vec3f, eps: f32, t: f32, ampScale: f32) -> vec3f {
-      let c = seaMapDetailed(pos, t, ampScale);
-      let dx = seaMapDetailed(vec3f(pos.x + eps, pos.y, pos.z), t, ampScale) - c;
-      let dz = seaMapDetailed(vec3f(pos.x, pos.y, pos.z + eps), t, ampScale) - c;
-      return normalize(vec3f(dx, eps, dz));
+    // 真实物理液态法线（最多 26 阶域拖拽毛细波 + 像素级 Nyquist 截止）：保留真实斜率而非虚假拉爆反光
+    fn oceanLiquidNormal(xz: vec2f, dist: f32, waveDepth: f32, t: f32, waveNorm: f32) -> vec3f {
+      let eps = max(0.008, dist * 0.0014);
+      let freqCap = clamp(420.0 / max(dist, 2.2), 4.0, 72.0);
+      let hC = waveHeight(xz, 26, t, waveNorm, freqCap) * waveDepth;
+      let hX = waveHeight(xz + vec2f(eps, 0.0), 26, t, waveNorm, freqCap) * waveDepth;
+      let hZ = waveHeight(xz + vec2f(0.0, eps), 26, t, waveNorm, freqCap) * waveDepth;
+      // 随波浪大小平滑增强微浪立体感（平海清柔平滑，高海况波面紧实起伏）
+      let relief = mix(0.92, 1.28, waveNorm);
+      return normalize(vec3f((hC - hX) * relief, eps, (hC - hZ) * relief));
     }
 
-    // 沉静纯正的深海天幕（白昼为纯粹北欧冷石板雾灰，零混浊褐感；黄昏渐变为暖桃金霞光）
-    fn seaSkyFast(rd: vec3f, sunDir: vec3f, dayMix: f32) -> vec3f {
+    // 能量守恒柔和海天大气（彻底消除过曝铬金属感，夕阳温润如铜金丝绸，白昼沉静如北欧深海）
+    fn seaSkyFast(rd: vec3f, sunDir: vec3f, dayMix: f32, forRefl: bool) -> vec3f {
       let y = max(rd.y, 0.0);
-      let zenith = mix(vec3f(0.055, 0.072, 0.110), vec3f(0.105, 0.128, 0.142), dayMix);
-      let midCol = mix(vec3f(0.185, 0.135, 0.155), vec3f(0.132, 0.165, 0.182), dayMix);
-      let horiz  = mix(vec3f(0.58,  0.31,  0.21),  vec3f(0.182, 0.228, 0.246), dayMix);
+      let zenith = mix(vec3f(0.048, 0.056, 0.092), vec3f(0.088, 0.114, 0.132), dayMix);
+      let midCol = mix(vec3f(0.150, 0.108, 0.125), vec3f(0.122, 0.158, 0.176), dayMix);
+      let horiz  = mix(vec3f(0.42,  0.22,  0.15),  vec3f(0.185, 0.238, 0.258), dayMix);
 
-      let y3 = min(y * 3.8, 1.0);
+      let y3 = min(y * 3.6, 1.0);
       var sky = mix(horiz, midCol, sqrt(y3));
       sky = mix(sky, zenith, sqrt(min(y, 1.0)) * 0.88);
 
       let sunCos = max(dot(rd, sunDir), 0.0);
       let sc2 = sunCos * sunCos;
       let sc6 = sc2 * sc2 * sc2;
-      let sunWarm = mix(vec3f(0.96, 0.50, 0.30), vec3f(0.18, 0.26, 0.28), dayMix);
-      sky += sunWarm * sc6 * mix(0.50, 0.08, dayMix);
+      let sunWarm = mix(vec3f(0.72, 0.36, 0.20), vec3f(0.14, 0.22, 0.24), dayMix);
+      sky += sunWarm * sc6 * mix(0.42, 0.07, dayMix);
       let sc18 = sc6 * sc6 * sc6;
       let sc54 = sc18 * sc18 * sc18;
-      sky += mix(vec3f(1.0, 0.78, 0.50), vec3f(0.28, 0.36, 0.38), dayMix) * sc54 * mix(0.62, 0.03, dayMix);
+      sky += mix(vec3f(0.88, 0.62, 0.38), vec3f(0.24, 0.34, 0.36), dayMix) * sc54 * mix(0.42, 0.04, dayMix);
+
+      // 反射通道严格能量守恒（水体表面吸收部分天光，绝不倒映出比天空更刺眼的过曝白光）
+      if (forRefl) {
+        sky *= mix(0.78, 0.96, dayMix);
+      }
       return sky;
     }
 
@@ -1744,127 +1788,103 @@
       let uv = v.uv;
       let aspect = u.resolution.x / max(u.resolution.y, 1.0);
       let p = (uv - 0.5) * vec2f(aspect, 1.0);
-      let t = u.time * 0.42;
       let m = (u.mouse - 0.5);
 
       let waveNorm = clamp(u.extra0, 0.08, 1.0);
-      // 日光曲线重映射：>= 55% 为纯粹清冷深海（零夕阳褐调混色），0~50% 丝滑过渡至暖金黄昏
       let dayMix = smoothstep(0.16, 0.56, clamp(u.extra1, 0.0, 1.0));
       let stormInt = clamp(u.extra2, 0.0, 1.0);
       let storm = oceanStormState(u.time, stormInt);
-      let ampScale = 0.42 + waveNorm * (0.45 + 0.95 * waveNorm);
 
-      let sunElev = mix(0.08, 0.58, dayMix);
-      let sunAz = mix(0.08, 0.42, dayMix) + m.x * 0.08;
+      // 波浪大小真正控制 3D 浪高（0.35m 平静薄涟 ~ 3.65m 汹涌巨浪）与流速，且保持机位固定让巨浪扑面抬升！
+      let waveCurve = waveNorm * (0.45 + 0.55 * waveNorm);
+      let waveDepth = mix(0.32, 3.65, waveCurve);
+      let tWave = u.time * mix(0.38, 0.88, waveNorm);
+
+      let sunElev = mix(0.085, 0.46, dayMix);
+      let sunAz = mix(0.08, 0.36, dayMix) + m.x * 0.08;
       let sunDir = normalize(vec3f(sunAz, sunElev, 1.0));
 
-      // 经典开阔远海机位：海平线位于顶部 ~29%，远方涌浪丘陵起伏清晰可见，中前景铺满细密深海碎浪
-      let ro = vec3f(m.x * 1.4, 5.2 + ampScale * 0.9, t * 1.6);
+      // 固定海平线机位高度（4.9m），高海况下 3.5m 级巨浪会真实隆起并勾勒出起伏的海丘地平线
+      let ro = vec3f(m.x * 1.6, 4.9, tWave * 1.25);
       let pitch = -0.155 - m.y * 0.022;
       let cp = cos(pitch);
       let sp = sin(pitch);
       let rawRd = normalize(vec3f(p.x * 1.08, p.y * 1.08, 1.48));
       let rd = normalize(vec3f(rawRd.x, rawRd.y * cp + rawRd.z * sp, -rawRd.y * sp + rawRd.z * cp));
 
-      // 雷暴强度高时略压低天幕明度，烘托乌云压顶的厚重氛围，让电光划破天际更具层次
-      let stormMood = mix(1.0, 0.80, smoothstep(0.45, 1.0, stormInt));
-      let skyBase = seaSkyFast(rd, sunDir, dayMix) * stormMood;
+      let stormMood = mix(1.0, 0.82, smoothstep(0.45, 1.0, stormInt));
+      let skyBase = seaSkyFast(rd, sunDir, dayMix, false) * stormMood;
       let skyFlash = oceanStormSky(rd, storm);
-      let skyCol = skyBase + skyFlash;
-      var col = skyCol;
+      var col = skyBase + skyFlash;
 
-      if (rd.y < 0.035) {
-        // 轻量 8 步区间二分光线求交：真实渲染地平线上起伏的 3D 远海涌浪丘陵剪影，同时保持极低 GPU 耗时
-        var tm = 0.8;
-        var tx = 140.0;
-        let hx = seaMap(ro + rd * tx, t, ampScale);
-        var hitPos = ro + rd * tx;
-        var hit = false;
-
-        if (hx <= 0.0) {
-          hit = true;
-          var hm = seaMap(ro + rd * tm, t, ampScale);
-          var hxCur = hx;
-          for (var i = 0; i < 8; i = i + 1) {
-            let tmid = mix(tm, tx, clamp(hm / max(hm - hxCur, 0.0001), 0.08, 0.92));
-            let pmid = ro + rd * tmid;
-            let hmid = seaMap(pmid, t, ampScale);
-            if (hmid < 0.0) {
-              tx = tmid;
-              hxCur = hmid;
-            } else {
-              tm = tmid;
-              hm = hmid;
-            }
-          }
-          hitPos = ro + rd * (0.5 * (tm + tx));
-        }
-
-        if (hit) {
-          let dist = length(hitPos - ro);
-          // 像素级自适应步长，近景锐利无比、远景零闪烁
-          let eps = max(0.012, dist * dist * 0.00018);
-          let normal = seaNormal(hitPos, eps, t, ampScale);
+      if (rd.y < -0.001) {
+        let hitT = traceOceanSlab(ro, rd, waveDepth, tWave, waveNorm);
+        if (hitT > 0.0) {
+          let hitPos = ro + rd * hitT;
+          let dist = hitT;
+          let normal = oceanLiquidNormal(hitPos.xz, dist, waveDepth, tWave, waveNorm);
 
           let viewDir = -rd;
-          let ndotv = max(dot(normal, viewDir), 0.0);
+          let ndotv = max(dot(normal, viewDir), 0.02);
           let omv = 1.0 - ndotv;
           let omv2 = omv * omv;
-          // 克制雾面海洋菲涅尔（均匀捕捉冷灰天光，无金属镜面反光柱）
-          let fresnel = clamp(0.04 + 0.64 * omv2 * omv2, 0.04, 0.68);
+          // 自然克制的真实水体菲涅尔（上限 0.72，保留深海通透质感而不泛白过曝）
+          let fresnel = clamp(0.03 + 0.72 * omv2 * omv2 * omv, 0.03, 0.72);
 
           let reflDir = reflect(rd, normal);
-          let reflRay = vec3f(reflDir.x, max(reflDir.y, 0.02), reflDir.z);
-          var reflCol = seaSkyFast(reflRay, sunDir, dayMix) * stormMood * mix(1.18, 1.32, dayMix);
+          let reflRay = normalize(vec3f(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
+          var reflCol = seaSkyFast(reflRay, sunDir, dayMix, true) * stormMood;
           if (storm.x > 0.002) {
-            // 碎浪镜面同步映出雷暴云闪与垂直闪电柱的破碎水光倒影
-            reflCol += oceanStormSky(reflRay, storm) * 0.72;
+            reflCol += oceanStormSky(reflRay, storm) * 0.78;
           }
 
-          // 正宗深海青蓝基调 + 碎浪次表面散射（波谷深邃墨青，浪脊泛出清冽灰青色）
-          let seaBase  = mix(vec3f(0.010, 0.024, 0.038), vec3f(0.009, 0.036, 0.048), dayMix);
-          let seaWater = mix(vec3f(0.055, 0.130, 0.155), vec3f(0.032, 0.128, 0.145), dayMix);
-          let diff = pow(clamp(dot(normal, normalize(vec3f(0.18, 0.78, 0.60))) * 0.42 + 0.58, 0.0, 1.0), 4.0);
-          var refrCol = seaBase + seaWater * diff * 0.34;
+          // 深海青蓝体散射：浪谷深邃沉静，高海况大浪的迎光面与薄浪峰透出清澈海青层次
+          let deepCol = mix(vec3f(0.006, 0.015, 0.026), vec3f(0.006, 0.024, 0.034), dayMix);
+          let sssCol  = mix(vec3f(0.042, 0.105, 0.125), vec3f(0.026, 0.118, 0.136), dayMix);
+          let crestN  = clamp(hitPos.y / max(waveDepth, 0.1), 0.0, 1.0);
+          let backLit = pow(max(dot(viewDir, normalize(-sunDir + normal * 0.45)), 0.0), 3.0);
+          let upLight = max(dot(normal, normalize(vec3f(0.12, 0.86, 0.48))), 0.0);
+          let waterBody = deepCol + sssCol * clamp(crestN * 0.48 + backLit * 0.24 + upLight * 0.16, 0.0, 0.88);
 
-          // 按真实浪高提亮浪峰透射，让每一簇碎浪都呈现清晰的 3D 立体层次
-          let atten = max(1.0 - dist * dist * 0.00015, 0.0);
-          refrCol += seaWater * max(hitPos.y - 0.35 * ampScale, 0.0) * 0.16 * atten;
+          var water = mix(waterBody, reflCol, fresnel);
 
-          var water = mix(refrCol, reflCol, fresnel);
-
-          // 锐利细碎的浪脊微光（白昼呈细腻均匀的灰青碎鳞，夕阳铺展温暖金色光毯）
+          // 柔和不刺眼的电影级水光（夕阳呈温润琥珀铜金丝光，白昼呈细腻冷银微光，绝不过曝发白）
           let halfVec = normalize(sunDir + viewDir);
           let nh = max(dot(normal, halfVec), 0.0);
           let nh4 = nh * nh * nh * nh;
           let nh16 = nh4 * nh4 * nh4 * nh4;
           let nh64 = nh16 * nh16 * nh16 * nh16;
-          let specTint = mix(vec3f(1.0, 0.66, 0.40), vec3f(0.54, 0.74, 0.78), dayMix);
-          let fxBoost = 1.0 + u.fxFlag * 0.38;
-          water += specTint * (nh64 * mix(1.8, 0.16, dayMix) * fxBoost + nh16 * mix(0.22, 0.04, dayMix));
+          let nh256 = nh64 * nh64 * nh64 * nh64;
+          let specTint = mix(vec3f(0.92, 0.56, 0.34), vec3f(0.58, 0.76, 0.80), dayMix);
+          let fxBoost = 1.0 + u.fxFlag * 0.32;
+          water += specTint * (nh256 * mix(0.95, 0.18, dayMix) * fxBoost + nh64 * mix(0.14, 0.02, dayMix));
 
-          // 闪电发生瞬间，碎浪迎电面同步爆发冰蓝银高光与海面瞬时漫射照明
+          // 闪电瞬间同步照亮湿润液态海面（镜面冰蓝倒影 + 浪脊电光）
           if (storm.x > 0.002) {
             let boltDir = normalize(vec3f(storm.y, 0.14, 1.0));
             let bHalf = normalize(boltDir + viewDir);
             let bnh = max(dot(normal, bHalf), 0.0);
             let bnh4 = bnh * bnh * bnh * bnh;
             let bnh16 = bnh4 * bnh4 * bnh4 * bnh4;
-            let bnh64 = bnh16 * bnh16 * bnh16 * bnh16;
+            let bnh128 = bnh16 * bnh16 * bnh16 * bnh16 * bnh16 * bnh16 * bnh16 * bnh16;
             let bDiff = max(dot(normal, boltDir), 0.0);
-            water += vec3f(0.56, 0.78, 1.0) * (bnh64 * 1.45 + bnh16 * 0.30 + bDiff * 0.095) * storm.x;
+            water += vec3f(0.56, 0.78, 1.0) * (bnh128 * 1.6 + bnh16 * 0.24 + bDiff * 0.08) * storm.x;
           }
 
-          // 浪尖细腻碎沫微粒（自然点缀在陡峭波峰，增强海水真实精细感）
-          let slope = clamp(1.0 - normal.y, 0.0, 1.0);
-          let foamMask = smoothstep(0.28 - waveNorm * 0.14, 0.62 - waveNorm * 0.12, slope * 1.65 + max(hitPos.y, 0.0) * 0.22)
-                       * smoothstep(0.18, 0.55, waveNorm + u.fxFlag * 0.15)
-                       * exp(-dist * 0.015);
-          let foamCol = mix(vec3f(0.78, 0.68, 0.60), vec3f(0.56, 0.72, 0.76), dayMix);
-          water = mix(water, foamCol, clamp(foamMask * 0.42, 0.0, 0.45));
+          // 仅在真正高海况（>50）最陡峭的浪尖浮现纤细蕾丝白沫，彻底杜绝大块灰色补丁！
+          let foamStr = smoothstep(0.50, 0.88, waveNorm);
+          if (foamStr > 0.01 && crestN > 0.64 && dist < 130.0) {
+            let slope = clamp(1.0 - normal.y, 0.0, 1.0);
+            let fp = hitPos.xz * 1.15 + vec2f(tWave * 0.25, -tWave * 0.18);
+            let fLace = noise(fp) * 0.55 + noise(fp * 2.7 + vec2f(2.1, -1.4)) * 0.45;
+            let foamScore = smoothstep(0.68, 0.94, crestN) * smoothstep(0.12, 0.46, slope) * smoothstep(0.46, 0.78, fLace);
+            let foamMask = foamScore * foamStr * (0.65 + 0.35 * u.fxFlag) * exp(-dist * 0.011);
+            let foamCol = mix(vec3f(0.80, 0.68, 0.58), vec3f(0.62, 0.76, 0.80), dayMix);
+            water = mix(water, foamCol, clamp(foamMask * 0.58, 0.0, 0.48));
+          }
 
-          // 柔和远景海雾，令远海涌浪丘陵自然隐入天幕（同步承载电光雾散）
-          let fog = 1.0 - exp(-dist * dist * 0.00014);
+          // 远海柔和海雾自然衔接（不再用直尺硬切地平线，让大浪 3D 起伏自然呈现）
+          let fog = 1.0 - exp(-dist * dist * 0.000052);
           col = mix(water, skyBase + skyFlash * 0.85, clamp(fog, 0.0, 1.0));
         }
       }
