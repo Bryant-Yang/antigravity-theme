@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
 const DEFAULT_CSS_PATH = path.join(ROOT_DIR, "warm-atelier.css");
+const OPENSEA_SCRIPT_PATH = path.join(ROOT_DIR, "opensea-fft.js");
 const STUDIO_SCRIPT_PATH = path.join(ROOT_DIR, "webgpu-studio.js");
 const VALID_SCENES = [
   "opensea",
@@ -103,6 +104,18 @@ function readDevToolsActivePort() {
   return null;
 }
 
+function isAntigravityPageTarget(t) {
+  if (!t || t.type !== "page" || !t.webSocketDebuggerUrl) return false;
+  const url = String(t.url || "");
+  if (!/^https?:\/\/(127\.0\.0\.1|localhost):\d+\//.test(url)) return false;
+  const title = String(t.title || "").trim();
+  // Antigravity 2.x（含 2.40+ 切换 http:// 后）主窗口标题以 Antigravity 结尾；
+  // 排除内嵌浏览器标签中的本地 dev server（http://127.0.0.1:xxxx）
+  if (/(?:^|\s-\s)Antigravity$/i.test(title)) return true;
+  // 仅当标题尚未就绪时按 Antigravity 原生路由兜底
+  return title === "" && /^https?:\/\/(127\.0\.0\.1|localhost):\d+\/($|\?|c\/|home\b|settings\b|plugins\b|automations\b)/.test(url);
+}
+
 async function discoverTargets(preferredPort) {
   const candidatePorts = [];
   if (preferredPort && preferredPort > 0) candidatePorts.push(preferredPort);
@@ -121,12 +134,7 @@ async function discoverTargets(preferredPort) {
       });
       if (!res.ok) continue;
       const list = await res.json();
-      const pages = list.filter(
-        (t) =>
-          t.type === "page" &&
-          t.webSocketDebuggerUrl &&
-          /^https:\/\/127\.0\.0\.1:\d+\//.test(String(t.url || ""))
-      );
+      const pages = list.filter(isAntigravityPageTarget);
       if (pages.length > 0) {
         return { port, pages };
       }
@@ -263,6 +271,10 @@ function buildRemoveExpression() {
     if (typeof window.__cosmicWebGpuCleanup === "function") {
       window.__cosmicWebGpuCleanup();
     }
+    if (typeof window.__agyWaterLabCleanup === "function") {
+      window.__agyWaterLabCleanup();
+    }
+    delete window.__agyOpenSeaFFT;
     if (window.__warmAtelierObserver) {
       window.__warmAtelierObserver.disconnect();
       delete window.__warmAtelierObserver;
@@ -286,13 +298,21 @@ async function runInject(args) {
 
   const cssText = fs.readFileSync(args.cssPath, "utf8");
   const expr = buildInjectExpression(cssText, args.mode);
+  const openSeaSource = fs.existsSync(OPENSEA_SCRIPT_PATH)
+    ? fs.readFileSync(OPENSEA_SCRIPT_PATH, "utf8")
+    : "";
   const studioSource = fs.existsSync(STUDIO_SCRIPT_PATH)
-    ? `window.__agyInitialScene = ${JSON.stringify(args.scene)};\n${fs.readFileSync(STUDIO_SCRIPT_PATH, "utf8")}`
+    ? `window.__agyInitialScene = ${JSON.stringify(args.scene)};\n${openSeaSource}\n${fs.readFileSync(STUDIO_SCRIPT_PATH, "utf8")}`
     : "";
 
   let injected = 0;
   for (const page of found.pages) {
     try {
+      const isShell = await cdpEvaluate(
+        page.webSocketDebuggerUrl,
+        `Boolean(document.body?.classList.contains("theme-standalone") || document.querySelector("[data-main-content-body], [data-testid='sidebar-split']"))`
+      );
+      if (!isShell) continue;
       const res = await cdpEvaluate(page.webSocketDebuggerUrl, expr);
       if (studioSource) {
         await cdpEvaluate(page.webSocketDebuggerUrl, studioSource);
@@ -408,14 +428,18 @@ async function runRelaunch(args) {
 
 async function runWatch(args) {
   await runInject(args);
-  console.log(`👀 正在监听 ${args.cssPath}，保存即热重载（按 Ctrl+C 退出）...`);
+  const watchTargets = [args.cssPath, OPENSEA_SCRIPT_PATH, STUDIO_SCRIPT_PATH].filter((p) => fs.existsSync(p));
+  console.log(`👀 正在监听 ${watchTargets.map((p) => path.basename(p)).join(" / ")}，保存即热重载（按 Ctrl+C 退出）...`);
   let timer = null;
-  fs.watch(args.cssPath, () => {
+  const trigger = () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
       runInject(args).catch((err) => console.error("热重载失败:", err.message));
     }, 120);
-  });
+  };
+  for (const targetPath of watchTargets) {
+    fs.watch(targetPath, trigger);
+  }
 }
 
 const PLIST_LABEL = "com.warmatelier.agy-theme";

@@ -18,6 +18,13 @@
   const WP_STORE = "files";
   const INITIAL_SCENE_OVERRIDE = typeof window.__agyInitialScene === "string" ? window.__agyInitialScene : null;
 
+  if (typeof window.__agyWaterLabCleanup === "function") {
+    try {
+      window.__agyWaterLabCleanup();
+    } catch {
+      // ignore experimental water lab cleanup
+    }
+  }
   if (typeof window.__cosmicWebGpuCleanup === "function") {
     try {
       window.__cosmicWebGpuCleanup();
@@ -36,9 +43,11 @@
     ecoMode: true,
     lightning: true,
     sceneFxMap: {},
-    oceanWave: 18, // 10 ~ 100（远海海平线默认：平静海况）
-    oceanDaylight: 78, // 0 ~ 100（远海海平线默认：午后冷石板海天）
-    oceanLightning: 35, // 0 ~ 100（远海海平线默认：远雷闪电）
+    oceanPreset: "northsea", // 远海海平线 12 套海况预设（默认：北海写实）
+    oceanCfg: null, // 远海自定义微调参数（空时直接沿用当前预设）
+    oceanWave: 50, // 10 ~ 100（风浪强度快捷映射）
+    oceanDaylight: 78, // 0 ~ 100（日光时刻快捷映射）
+    oceanLightning: 25, // 0 ~ 100（海上闪电强度快捷映射）
     openseaFxCustom: false, // 用户是否在远海场景手动改过微粒/星座开关
     nonOceanFx: null, // 切入远海前保留的其他场景微粒/星座状态
     aiPulse: true,
@@ -86,6 +95,78 @@
   }
 
   const state = loadState();
+  const OPENSEA_MOD = window.__agyOpenSeaFFT || null;
+  const FALLBACK_OCEAN_PRESET = {
+    label: "🌊 北海写实",
+    tip: "经典北海冷石板大洋，真实涌浪层次、克制白沫与远处隐雷",
+    accent: "#8fe9e4",
+    mood: "cool",
+    windSpeed: 13.5,
+    windDir: 22,
+    jonswapGamma: 3.3,
+    choppiness: 1.15,
+    waveHeight: 1.05,
+    detailWeight: 1.0,
+    timeSpeed: 0.9,
+    daylight: 78,
+    palette: "northsea",
+    cloudCover: 42,
+    useClouds: true,
+    useBrunetonGGX: true,
+    specStrength: 1.0,
+    fresnelScale: 0.92,
+    sssStrength: 1.05,
+    useJacobianFoam: true,
+    foamThreshold: 0.68,
+    foamDecay: 0.962,
+    useSubsurfaceVeil: true,
+    lightning: 25,
+    useRippleSim: true,
+    shallowMode: false,
+    shallowDepth: 3.0,
+    causticsStrength: 1.1,
+    camHeight: 5.4,
+    camPitch: -0.16,
+  };
+
+  function getOceanPresetMeta(key) {
+    if (OPENSEA_MOD && OPENSEA_MOD.PRESETS) {
+      return OPENSEA_MOD.PRESETS[key] || OPENSEA_MOD.PRESETS.northsea || FALLBACK_OCEAN_PRESET;
+    }
+    return FALLBACK_OCEAN_PRESET;
+  }
+
+  function waveStrengthFromOceanCfg(oc) {
+    const ws = Number.isFinite(Number(oc?.windSpeed)) ? Number(oc.windSpeed) : 13.5;
+    return Math.round(Math.max(10, Math.min(100, 10 + ((ws - 4.2) / 18.8) * 90)));
+  }
+
+  function getOceanCfg() {
+    const base = getOceanPresetMeta(state.oceanPreset || "northsea");
+    const custom = state.oceanCfg && typeof state.oceanCfg === "object" ? state.oceanCfg : null;
+    return custom ? { ...base, ...custom } : { ...base };
+  }
+
+  function ensureOceanCfgMutable() {
+    if (!state.oceanCfg || typeof state.oceanCfg !== "object") {
+      const { label, tip, accent, mood, ...params } = getOceanPresetMeta(state.oceanPreset || "northsea");
+      state.oceanCfg = { ...params };
+    }
+    return state.oceanCfg;
+  }
+
+  function getOceanMood(oc) {
+    if (Number(oc.daylight) < 38) return "sunset";
+    const pal = oc.palette || "northsea";
+    if (pal === "aurora") return "aurora";
+    if (pal === "jade_mist") return "jade";
+    if (pal === "arctic") return "arctic";
+    if (pal === "moonlight") return "night";
+    if (pal === "deep") return "storm";
+    if (pal === "amber_dusk") return "sunset";
+    return "cool";
+  }
+
   function saveState() {
     try {
       const { panelOpen, ...persist } = state;
@@ -1538,366 +1619,9 @@
     }
   `;
 
-  // (20) 远海海平线（Open Sea Horizon · 真实尺度 3D 涌浪 + JONSWAP 域拖拽液态波鳞 + 能量守恒水光 + 拟真海上闪电）
-  const SHADER_OPENSEA = WGSL_COMMON + /* wgsl */ `
-    // 短峰弯曲波群 + 物理域拖拽海浪高度场（彻底消除平行长波交叉产生的菱形格子味）：
-    // 每阶波脊沿垂直方向做双无理频相位弯曲（bend）与波群包络调制（packet），使平海也呈自然短峰流动水纹
-    fn waveHeight(pos_in: vec2f, iters: i32, t: f32, waveNorm: f32, freqCap: f32) -> f32 {
-      var p = pos_in;
-      let dragScale = mix(0.28, 0.44, waveNorm);
-      // 波浪越大，主涌浪波长越宏大（频率从 0.62 降至 0.19），真正呈现大洋涌浪体量变化
-      var freq = mix(0.62, 0.19, waveNorm);
-      var speed = mix(0.85, 1.55, waveNorm);
-      var weight = 1.0;
-      var sumVal = 0.0;
-      var sumW = 0.0;
-
-      for (var i = 0; i < iters; i = i + 1) {
-        if (i >= 6 && freq > freqCap) { break; }
-        let fi = f32(i);
-        // JONSWAP 风锥角分布：主涌浪收敛在主风向 ±22°，微浪逐阶自然散开
-        let hDir = hash11(fi * 19.37 + 1.13) * 2.0 - 1.0;
-        let spread = mix(0.36, 1.16, clamp(fi / 14.0, 0.0, 1.0));
-        let ang = 0.14 + hDir * spread;
-        let dir = vec2f(sin(ang), cos(ang));
-        let perp = vec2f(-dir.y, dir.x);
-        let phOff = hash11(fi * 53.71 + 7.9) * 6.283185;
-
-        // 核心去格子项：沿波脊横向做双无理频弯曲与短峰波群包络，彻底打碎平面波正交网格！
-        let tr = dot(p, perp) * freq;
-        let bend = sin(tr * 0.31 + t * 0.21 + phOff * 1.73) * 1.25
-                 + sin(tr * 0.67 - t * 0.15 + phOff * 3.11) * 0.55;
-        let packet = 0.62 + 0.38 * sin(tr * 0.23 - t * 0.13 + phOff * 2.37);
-
-        let ph = dot(p, dir) * freq + bend + t * speed + phOff;
-        let w = exp(sin(ph) - 1.0) * packet;
-        let dw = -w * cos(ph);
-        // 流体域拖拽：微浪自然聚拢在涌浪迎风坡，波谷丝滑流动
-        p += dir * (dw * weight * dragScale);
-        sumVal += w * weight;
-        sumW += weight;
-        if (i == 3) {
-          freq = max(freq * 1.46, 0.98);
-          weight *= mix(0.76, 0.48, waveNorm);
-        } else {
-          freq *= 1.19;
-          weight *= 0.815;
-        }
-        speed *= 1.06;
-      }
-      return sumVal / max(sumW, 0.001);
-    }
-
-    // 高精度 14 步紧致包围层 3D 海面求交（y ∈ [0, waveDepth]）：大浪零穿透、零平底灰块伪影
-    fn traceOceanSlab(ro: vec3f, rd: vec3f, waveDepth: f32, t: f32, waveNorm: f32) -> f32 {
-      let maxD = 260.0;
-      let invNegY = 1.0 / max(-rd.y, 0.0015);
-      let tHi = max(0.6, (ro.y - waveDepth) * invNegY);
-      if (tHi >= maxD) {
-        return -1.0;
-      }
-      let tLo = min(maxD, ro.y * invNegY);
-      let span = max(tLo - tHi, 0.05);
-      let stepT = span / 14.0;
-      var prevT = tHi;
-      for (var i = 1; i <= 14; i = i + 1) {
-        let curT = tHi + stepT * f32(i);
-        let pos = ro + rd * curT;
-        let h = waveHeight(pos.xz, 7, t, waveNorm, 6.0) * waveDepth;
-        if (pos.y <= h) {
-          var a = prevT;
-          var b = curT;
-          for (var j = 0; j < 5; j = j + 1) {
-            let mid = 0.5 * (a + b);
-            let mp = ro + rd * mid;
-            let mh = waveHeight(mp.xz, 7, t, waveNorm, 6.0) * waveDepth;
-            if (mp.y <= mh) {
-              b = mid;
-            } else {
-              a = mid;
-            }
-          }
-          return 0.5 * (a + b);
-        }
-        prevT = curT;
-      }
-      // 若光线滑过所有涌浪峰顶直抵远方，则按远天处理，绝不强制拍平到 y=0 地面！
-      return -1.0;
-    }
-
-    // 真实物理液态法线（最多 26 阶域拖拽毛细波 + 像素级 Nyquist 截止）：保留真实斜率而非虚假拉爆反光
-    fn oceanLiquidNormal(xz: vec2f, dist: f32, waveDepth: f32, t: f32, waveNorm: f32) -> vec3f {
-      let eps = max(0.008, dist * 0.0014);
-      let freqCap = clamp(420.0 / max(dist, 2.2), 4.0, 72.0);
-      let hC = waveHeight(xz, 26, t, waveNorm, freqCap) * waveDepth;
-      let hX = waveHeight(xz + vec2f(eps, 0.0), 26, t, waveNorm, freqCap) * waveDepth;
-      let hZ = waveHeight(xz + vec2f(0.0, eps), 26, t, waveNorm, freqCap) * waveDepth;
-      // 随波浪大小平滑增强微浪立体感（平海清柔平滑，高海况波面紧实起伏）
-      let relief = mix(0.92, 1.28, waveNorm);
-      return normalize(vec3f((hC - hX) * relief, eps, (hC - hZ) * relief));
-    }
-
-    // 能量守恒柔和海天大气（彻底消除过曝铬金属感，夕阳温润如铜金丝绸，白昼沉静如北欧深海）
-    fn seaSkyFast(rd: vec3f, sunDir: vec3f, dayMix: f32, forRefl: bool) -> vec3f {
-      let y = max(rd.y, 0.0);
-      let zenith = mix(vec3f(0.048, 0.056, 0.092), vec3f(0.088, 0.114, 0.132), dayMix);
-      let midCol = mix(vec3f(0.150, 0.108, 0.125), vec3f(0.122, 0.158, 0.176), dayMix);
-      let horiz  = mix(vec3f(0.42,  0.22,  0.15),  vec3f(0.185, 0.238, 0.258), dayMix);
-
-      let y3 = min(y * 3.6, 1.0);
-      var sky = mix(horiz, midCol, sqrt(y3));
-      sky = mix(sky, zenith, sqrt(min(y, 1.0)) * 0.88);
-
-      let sunCos = max(dot(rd, sunDir), 0.0);
-      let sc2 = sunCos * sunCos;
-      let sc6 = sc2 * sc2 * sc2;
-      let sunWarm = mix(vec3f(0.72, 0.36, 0.20), vec3f(0.14, 0.22, 0.24), dayMix);
-      sky += sunWarm * sc6 * mix(0.42, 0.07, dayMix);
-      let sc18 = sc6 * sc6 * sc6;
-      let sc54 = sc18 * sc18 * sc18;
-      sky += mix(vec3f(0.88, 0.62, 0.38), vec3f(0.24, 0.34, 0.36), dayMix) * sc54 * mix(0.42, 0.04, dayMix);
-
-      // 反射通道严格能量守恒（水体表面吸收部分天光，绝不倒映出比天空更刺眼的过曝白光）
-      if (forRefl) {
-        sky *= mix(0.78, 0.96, dayMix);
-      }
-      return sky;
-    }
-
-    // 锯齿状自然分叉电弧折线偏移（针对可见海天仰角 [0, 0.195] 标定自然紧致的纵深拐折）
-    fn boltJitter(y: f32, seed: f32) -> f32 {
-      let a = abs(fract(y * 12.5 + seed * 7.13) - 0.5) - 0.25;
-      let b = abs(fract(y * 31.7 + seed * 19.4) - 0.5) - 0.25;
-      let c = abs(fract(y * 72.3 + seed * 41.7) - 0.5) - 0.25;
-      let d = abs(fract(y * 148.0 + seed * 83.2) - 0.5) - 0.25;
-      return a * 0.105 + b * 0.046 + c * 0.020 + d * 0.008;
-    }
-
-    // 计算当前帧的海上雷暴闪电状态：vec4(flashEnv, boltAz, hasBolt, seed)
-    fn oceanStormState(timeSec: f32, stormInt: f32) -> vec4f {
-      if (stormInt <= 0.005) {
-        return vec4f(0.0);
-      }
-      // 随强度调节落雷间隔：微弱远雷约 9.0s 一次，强风暴约 2.6s 一次
-      let period = mix(9.0, 2.6, stormInt);
-      let slot = floor(timeSec / period);
-      let localT = fract(timeSec / period) * period;
-      let seed = hash11(slot * 17.31 + 3.7);
-      let seed2 = hash11(slot * 43.17 + 11.2);
-      // 保持真实大自然的不规则落雷节奏，不做机械节拍器
-      let triggerProb = mix(0.55, 0.96, stormInt);
-      if (seed > triggerProb) {
-        return vec4f(0.0);
-      }
-      let startOff = seed2 * period * 0.52;
-      let age = localT - startOff;
-      if (age < 0.0 || age > 0.88) {
-        return vec4f(0.0);
-      }
-      // 拟真多重回击闪烁包络：主闪锐峰 + 0.16s 二次回击 + 可选三次余闪 + 云层余辉
-      let stroke1 = exp(-age * 11.5);
-      let dt2 = age - 0.17;
-      let stroke2 = 0.88 * exp(-dt2 * dt2 * 260.0);
-      let dt3 = age - 0.34;
-      let stroke3 = select(0.0, 0.52 * exp(-dt3 * dt3 * 220.0), seed2 > 0.45);
-      let afterglow = 0.28 * exp(-age * 3.8);
-      let env = clamp((stroke1 + stroke2 + stroke3 + afterglow) * mix(0.82, 1.32, stormInt), 0.0, 1.45);
-
-      // 避开左侧边栏盲区，将落雷方位落在可视开阔海面 [-0.36, +0.64]
-      let boltAz = -0.36 + hash11(slot * 71.9 + 5.3) * 1.00;
-      // 约 75% 为云对海锯齿分叉主闪电，25% 为云内片状隐闪（只点亮积雨云与海面反射）
-      let hasBolt = select(0.0, 1.0, hash11(slot * 29.3 + 1.9) < mix(0.65, 0.86, stormInt));
-      return vec4f(env, boltAz, hasBolt, seed + slot * 0.137);
-    }
-
-    // 渲染天际雷暴云内闪 + 锯齿分叉主闪电柱与双侧支电弧（精准适配可见海天仰角 [0, 0.20]）
-    fn oceanStormSky(rd: vec3f, storm: vec4f) -> vec3f {
-      let flash = storm.x;
-      if (flash <= 0.002 || rd.y < -0.015) {
-        return vec3f(0.0);
-      }
-      let boltAz = storm.y;
-      let hasBolt = storm.z;
-      let seed = storm.w;
-      let az = rd.x / max(rd.z, 0.2);
-      let el = max(rd.y, 0.0);
-
-      // 1) 积雨云底片状内闪（低空雷暴云层内部透出的冰蓝白电晕）
-      let cloudP = vec2f(az * 3.0 + seed * 3.1, el * 14.0);
-      let cloudDensity = noise(cloudP) * 0.62 + noise(cloudP * 2.3 + vec2f(1.7, -0.9)) * 0.38;
-      let cloudDist = length(vec2f((az - boltAz) * 1.35, (el - 0.115) * 6.2));
-      let sheetGlow = exp(-cloudDist * 2.15) * (0.48 + 0.90 * cloudDensity) * smoothstep(0.0, 0.032, el);
-      let horizonBounce = exp(-abs(az - boltAz) * 2.1) * exp(-el * 15.0) * 0.52;
-      var light = vec3f(0.56, 0.76, 1.05) * (sheetGlow * 0.92 + horizonBounce) * flash;
-
-      // 2) 云对海锯齿分叉主闪电（顶部隐于云底 el≈0.19，底部直落海平线后方并被 3D 涌浪自然遮挡）
-      if (hasBolt > 0.5 && abs(az - boltAz) < 0.30 && el < 0.24) {
-        let tilt = (hash11(seed * 31.7) - 0.5) * 0.34;
-        let topFade = smoothstep(0.215, 0.155, el);
-        let botFade = smoothstep(-0.008, 0.012, rd.y);
-        let mainX = boltAz + tilt * (0.16 - el) + boltJitter(el, seed);
-        let mainX2 = boltAz + tilt * (0.16 - (el + 0.004)) + boltJitter(el + 0.004, seed);
-        let mSlope = (mainX2 - mainX) * 250.0;
-        let dMain = abs(az - mainX) / sqrt(1.0 + min(mSlope * mSlope, 9.0));
-        let coreW = mix(0.0014, 0.0022, clamp(el * 5.0, 0.0, 1.0));
-        let core = exp(-dMain / coreW);
-        let halo = exp(-dMain / 0.015) * 0.52 + exp(-dMain / 0.062) * 0.18;
-        let boltVis = topFade * botFade;
-        light += (vec3f(1.0, 0.99, 1.0) * core * 3.4 + vec3f(0.52, 0.80, 1.05) * halo * 1.9) * boltVis * flash;
-
-        // 侧支分叉 1（中上部向一侧斜劈）
-        let b1Top = 0.095 + hash11(seed * 53.1) * 0.065;
-        let b1Bot = max(0.010, b1Top - (0.055 + hash11(seed * 67.3) * 0.055));
-        if (el < b1Top && el > b1Bot) {
-          let b1Dir = select(-1.0, 1.0, hash11(seed * 19.7) > 0.5);
-          let b1Base = boltAz + tilt * (0.16 - b1Top) + boltJitter(b1Top, seed);
-          let b1T = (b1Top - el) / max(b1Top - b1Bot, 0.008);
-          let b1X = b1Base + b1Dir * b1T * 0.095 + boltJitter(el * 1.45, seed + 4.2) * 0.52;
-          let b1X2 = b1Base + b1Dir * ((b1Top - (el + 0.004)) / max(b1Top - b1Bot, 0.008)) * 0.095 + boltJitter((el + 0.004) * 1.45, seed + 4.2) * 0.52;
-          let b1Slope = (b1X2 - b1X) * 250.0;
-          let dB1 = abs(az - b1X) / sqrt(1.0 + min(b1Slope * b1Slope, 9.0));
-          let b1Fade = (1.0 - b1T * 0.78) * smoothstep(b1Bot, b1Bot + 0.014, el);
-          let b1Core = exp(-dB1 / 0.0010);
-          let b1Halo = exp(-dB1 / 0.010) * 0.38;
-          light += (vec3f(0.96, 0.98, 1.0) * b1Core * 2.1 + vec3f(0.46, 0.76, 1.0) * b1Halo) * b1Fade * flash;
-        }
-
-        // 侧支分叉 2（中下部向另一侧分出细支）
-        let b2Top = 0.055 + hash11(seed * 89.3) * 0.055;
-        let b2Bot = max(0.006, b2Top - 0.048);
-        if (el < b2Top && el > b2Bot) {
-          let b2Dir = select(1.0, -1.0, hash11(seed * 19.7) > 0.5);
-          let b2Base = boltAz + tilt * (0.16 - b2Top) + boltJitter(b2Top, seed);
-          let b2T = (b2Top - el) / max(b2Top - b2Bot, 0.008);
-          let b2X = b2Base + b2Dir * b2T * 0.072 + boltJitter(el * 1.75, seed + 9.1) * 0.42;
-          let b2X2 = b2Base + b2Dir * ((b2Top - (el + 0.004)) / max(b2Top - b2Bot, 0.008)) * 0.072 + boltJitter((el + 0.004) * 1.75, seed + 9.1) * 0.42;
-          let b2Slope = (b2X2 - b2X) * 250.0;
-          let dB2 = abs(az - b2X) / sqrt(1.0 + min(b2Slope * b2Slope, 9.0));
-          let b2Fade = (1.0 - b2T * 0.82) * smoothstep(b2Bot, b2Bot + 0.012, el);
-          let b2Core = exp(-dB2 / 0.00085);
-          let b2Halo = exp(-dB2 / 0.0085) * 0.32;
-          light += (vec3f(0.94, 0.97, 1.0) * b2Core * 1.65 + vec3f(0.45, 0.74, 1.0) * b2Halo) * b2Fade * flash;
-        }
-      }
-
-      return light;
-    }
-
-    @fragment
-    fn fs(v: VsOut) -> @location(0) vec4f {
-      let uv = v.uv;
-      let aspect = u.resolution.x / max(u.resolution.y, 1.0);
-      let p = (uv - 0.5) * vec2f(aspect, 1.0);
-      let m = (u.mouse - 0.5);
-
-      let waveNorm = clamp(u.extra0, 0.08, 1.0);
-      let dayMix = smoothstep(0.16, 0.56, clamp(u.extra1, 0.0, 1.0));
-      let stormInt = clamp(u.extra2, 0.0, 1.0);
-      let storm = oceanStormState(u.time, stormInt);
-
-      // 波浪大小真正控制 3D 浪高（0.35m 平静薄涟 ~ 3.65m 汹涌巨浪）与流速，且保持机位固定让巨浪扑面抬升！
-      let waveCurve = waveNorm * (0.45 + 0.55 * waveNorm);
-      let waveDepth = mix(0.32, 3.65, waveCurve);
-      let tWave = u.time * mix(0.38, 0.88, waveNorm);
-
-      let sunElev = mix(0.085, 0.46, dayMix);
-      let sunAz = mix(0.08, 0.36, dayMix) + m.x * 0.08;
-      let sunDir = normalize(vec3f(sunAz, sunElev, 1.0));
-
-      // 固定海平线机位高度（4.9m），高海况下 3.5m 级巨浪会真实隆起并勾勒出起伏的海丘地平线
-      let ro = vec3f(m.x * 1.6, 4.9, tWave * 1.25);
-      let pitch = -0.155 - m.y * 0.022;
-      let cp = cos(pitch);
-      let sp = sin(pitch);
-      let rawRd = normalize(vec3f(p.x * 1.08, p.y * 1.08, 1.48));
-      let rd = normalize(vec3f(rawRd.x, rawRd.y * cp + rawRd.z * sp, -rawRd.y * sp + rawRd.z * cp));
-
-      let stormMood = mix(1.0, 0.82, smoothstep(0.45, 1.0, stormInt));
-      let skyBase = seaSkyFast(rd, sunDir, dayMix, false) * stormMood;
-      let skyFlash = oceanStormSky(rd, storm);
-      var col = skyBase + skyFlash;
-
-      if (rd.y < -0.001) {
-        let hitT = traceOceanSlab(ro, rd, waveDepth, tWave, waveNorm);
-        if (hitT > 0.0) {
-          let hitPos = ro + rd * hitT;
-          let dist = hitT;
-          let normal = oceanLiquidNormal(hitPos.xz, dist, waveDepth, tWave, waveNorm);
-
-          let viewDir = -rd;
-          let ndotv = max(dot(normal, viewDir), 0.02);
-          let omv = 1.0 - ndotv;
-          let omv2 = omv * omv;
-          // 自然克制的真实水体菲涅尔（上限 0.72，保留深海通透质感而不泛白过曝）
-          let fresnel = clamp(0.03 + 0.72 * omv2 * omv2 * omv, 0.03, 0.72);
-
-          let reflDir = reflect(rd, normal);
-          let reflRay = normalize(vec3f(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
-          var reflCol = seaSkyFast(reflRay, sunDir, dayMix, true) * stormMood;
-          if (storm.x > 0.002) {
-            reflCol += oceanStormSky(reflRay, storm) * 0.78;
-          }
-
-          // 深海青蓝体散射：浪谷深邃沉静，高海况大浪的迎光面与薄浪峰透出清澈海青层次
-          let deepCol = mix(vec3f(0.006, 0.015, 0.026), vec3f(0.006, 0.024, 0.034), dayMix);
-          let sssCol  = mix(vec3f(0.042, 0.105, 0.125), vec3f(0.026, 0.118, 0.136), dayMix);
-          let crestN  = clamp(hitPos.y / max(waveDepth, 0.1), 0.0, 1.0);
-          let backLit = pow(max(dot(viewDir, normalize(-sunDir + normal * 0.45)), 0.0), 3.0);
-          let upLight = max(dot(normal, normalize(vec3f(0.12, 0.86, 0.48))), 0.0);
-          let waterBody = deepCol + sssCol * clamp(crestN * 0.48 + backLit * 0.24 + upLight * 0.16, 0.0, 0.88);
-
-          var water = mix(waterBody, reflCol, fresnel);
-
-          // 柔和不刺眼的电影级水光（夕阳呈温润琥珀铜金丝光，白昼呈细腻冷银微光，绝不过曝发白）
-          let halfVec = normalize(sunDir + viewDir);
-          let nh = max(dot(normal, halfVec), 0.0);
-          let nh4 = nh * nh * nh * nh;
-          let nh16 = nh4 * nh4 * nh4 * nh4;
-          let nh64 = nh16 * nh16 * nh16 * nh16;
-          let nh256 = nh64 * nh64 * nh64 * nh64;
-          let specTint = mix(vec3f(0.92, 0.56, 0.34), vec3f(0.58, 0.76, 0.80), dayMix);
-          let fxBoost = 1.0 + u.fxFlag * 0.32;
-          water += specTint * (nh256 * mix(0.95, 0.18, dayMix) * fxBoost + nh64 * mix(0.14, 0.02, dayMix));
-
-          // 闪电瞬间同步照亮湿润液态海面（镜面冰蓝倒影 + 浪脊电光）
-          if (storm.x > 0.002) {
-            let boltDir = normalize(vec3f(storm.y, 0.14, 1.0));
-            let bHalf = normalize(boltDir + viewDir);
-            let bnh = max(dot(normal, bHalf), 0.0);
-            let bnh4 = bnh * bnh * bnh * bnh;
-            let bnh16 = bnh4 * bnh4 * bnh4 * bnh4;
-            let bnh128 = bnh16 * bnh16 * bnh16 * bnh16 * bnh16 * bnh16 * bnh16 * bnh16;
-            let bDiff = max(dot(normal, boltDir), 0.0);
-            water += vec3f(0.56, 0.78, 1.0) * (bnh128 * 1.6 + bnh16 * 0.24 + bDiff * 0.08) * storm.x;
-          }
-
-          // 仅在真正高海况（>50）最陡峭的浪尖浮现纤细蕾丝白沫，彻底杜绝大块灰色补丁！
-          let foamStr = smoothstep(0.50, 0.88, waveNorm);
-          if (foamStr > 0.01 && crestN > 0.64 && dist < 130.0) {
-            let slope = clamp(1.0 - normal.y, 0.0, 1.0);
-            let fp = hitPos.xz * 1.15 + vec2f(tWave * 0.25, -tWave * 0.18);
-            let fLace = noise(fp) * 0.55 + noise(fp * 2.7 + vec2f(2.1, -1.4)) * 0.45;
-            let foamScore = smoothstep(0.68, 0.94, crestN) * smoothstep(0.12, 0.46, slope) * smoothstep(0.46, 0.78, fLace);
-            let foamMask = foamScore * foamStr * (0.65 + 0.35 * u.fxFlag) * exp(-dist * 0.011);
-            let foamCol = mix(vec3f(0.80, 0.68, 0.58), vec3f(0.62, 0.76, 0.80), dayMix);
-            water = mix(water, foamCol, clamp(foamMask * 0.58, 0.0, 0.48));
-          }
-
-          // 远海柔和海雾自然衔接（不再用直尺硬切地平线，让大浪 3D 起伏自然呈现）
-          let fog = 1.0 - exp(-dist * dist * 0.000052);
-          col = mix(water, skyBase + skyFlash * 0.85, clamp(fog, 0.0, 1.0));
-        }
-      }
-
-      let vig = 1.0 - smoothstep(0.65, 1.62, length(p * vec2f(0.75, 1.0)));
-      col *= 0.90 + 0.10 * vig;
-
-      return vec4f(aces(col), 1.0);
-    }
-  `;
+  // (20) 远海海平线由独立多级联海洋内核 opensea-fft.js 懒加载驱动
 
   const SHADER_MAP = {
-    opensea: SHADER_OPENSEA,
     cyberrain: SHADER_CYBERRAIN,
     cosmic: SHADER_COSMIC,
     blackhole: SHADER_BLACKHOLE,
@@ -1959,6 +1683,7 @@
   let destroyed = false;
   let device = null;
   let gpuCtx = null;
+  let openSeaEngine = null;
   let uniformBuffer = null;
   let uniformData = new Float32Array(12);
   const pipelines = {};
@@ -2914,7 +2639,8 @@
     } else if (state.scene !== "wallpaper" || !state.autoAccent) {
       applyAccentOverride("");
       const picker = document.getElementById("agy-accent-picker");
-      const defaultHex = (SCENE_COLORS[state.scene] && SCENE_COLORS[state.scene][0]) || "#22d3ee";
+      const oceanAccent = state.scene === "opensea" ? getOceanPresetMeta(state.oceanPreset || "northsea").accent : "";
+      const defaultHex = oceanAccent || (SCENE_COLORS[state.scene] && SCENE_COLORS[state.scene][0]) || "#22d3ee";
       if (picker && picker.value.toLowerCase() !== defaultHex.toLowerCase()) {
         picker.value = defaultHex;
       }
@@ -2942,7 +2668,18 @@
     if (oceanLab) {
       oceanLab.style.display = state.scene === "opensea" ? "flex" : "none";
     }
-    html.setAttribute("data-ocean-sunset", state.scene === "opensea" && Number(state.oceanDaylight) < 38 ? "on" : "off");
+    const oceanPresetsCard = document.getElementById("agy-ocean-presets-card");
+    if (oceanPresetsCard) {
+      oceanPresetsCard.style.display = state.scene === "opensea" ? "flex" : "none";
+    }
+    const ocNow = getOceanCfg();
+    const oceanMood = state.scene === "opensea" ? getOceanMood(ocNow) : "";
+    html.setAttribute("data-ocean-sunset", state.scene === "opensea" && Number(ocNow.daylight) < 38 ? "on" : "off");
+    if (oceanMood) {
+      html.setAttribute("data-ocean-mood", oceanMood);
+    } else {
+      html.removeAttribute("data-ocean-mood");
+    }
     resizeCanvases();
 
     const nowHr = new Date().getHours() + new Date().getMinutes() / 60;
@@ -3082,6 +2819,15 @@
     }
     targetMouseX = e.clientX / Math.max(window.innerWidth, 1);
     targetMouseY = 1.0 - e.clientY / Math.max(window.innerHeight, 1);
+    if (
+      state.scene === "opensea" &&
+      openSeaEngine &&
+      getOceanCfg().useRippleSim !== false &&
+      targetMouseY < 0.72 &&
+      !(e.target && e.target.closest && e.target.closest(`#${UI_ROOT_ID}`))
+    ) {
+      openSeaEngine.dropRipple(targetMouseX, targetMouseY, 0.14);
+    }
     if (state.cursorTrail) {
       cursorTrail.push({ x: e.clientX, y: e.clientY, life: 1.0 });
       if (cursorTrail.length > 18) cursorTrail.shift();
@@ -3090,8 +2836,15 @@
 
   const onPointerDown = (e) => {
     markActive();
-    if (!state.clickRipple) return;
     if (e.target && e.target.closest && e.target.closest(`#${UI_ROOT_ID}`)) return;
+    if (state.scene === "opensea" && openSeaEngine && getOceanCfg().useRippleSim !== false) {
+      const nx = e.clientX / Math.max(window.innerWidth, 1);
+      const ny = 1.0 - e.clientY / Math.max(window.innerHeight, 1);
+      if (ny < 0.74) {
+        openSeaEngine.dropRipple(nx, ny, 0.52);
+      }
+    }
+    if (!state.clickRipple) return;
     const palette = SCENE_COLORS[state.scene] || SCENE_COLORS.cyberrain;
     ripples.push({
       x: e.clientX,
@@ -3677,17 +3430,24 @@
       { id: "chrome", label: "🫧 液态金属" },
       { id: "sakura", label: "🌸 樱吹雪夜" },
       { id: "ember", label: "🔥 火山余烬" },
-      { id: "circadian", label: "🌅 真实昼夜" },
     ];
-    const SCENES_LIGHT_AND_BASE = [
+    const SCENES_DAY_LIGHT = [
+      { id: "circadian", label: "🌅 真实昼夜" },
       { id: "sunlit", label: "🌤️ 午后窗影" },
       { id: "inkwash", label: "🏔️ 水墨云海" },
       { id: "matcha", label: "🍵 禅意抹茶" },
+    ];
+    const SCENES_BASE = [
       { id: "wallpaper", label: "🎬 动态壁纸" },
       { id: "none", label: "☕ 纯净编辑室" },
     ];
     const VALID_TABS = new Set(["scenes", "visual", "fx", "focus"]);
     const initTab = VALID_TABS.has(state.activeTab) ? state.activeTab : "scenes";
+    const initOcean = getOceanCfg();
+    const initOceanWave = waveStrengthFromOceanCfg(initOcean);
+    const oceanGroups = (OPENSEA_MOD && OPENSEA_MOD.PRESET_GROUPS) || [];
+    const oceanPresets = (OPENSEA_MOD && OPENSEA_MOD.PRESETS) || { northsea: FALLBACK_OCEAN_PRESET };
+    const initOceanMeta = getOceanPresetMeta(state.oceanPreset || "northsea");
 
     root.innerHTML = `
       <div class="agy-studio-panel" data-open="false">
@@ -3705,16 +3465,45 @@
         <div class="agy-tab-body">
           <!-- 分页 1：场景与壁纸 -->
           <div class="agy-tab-pane ${initTab === "scenes" ? "active" : ""}" data-pane="scenes">
-            <div class="agy-studio-sec-label">深色与昼夜动态场景</div>
+            <div class="agy-ocean-presets-card" id="agy-ocean-presets-card" style="${state.scene === "opensea" ? "display:flex" : "display:none"}">
+              <div class="agy-ocean-card-head">
+                <span>🌊 远海海况 · 12 套预设</span>
+                <button type="button" class="agy-mini-btn" id="agy-ocean-goto-fx">微调 ↗</button>
+              </div>
+              ${oceanGroups
+                .map(
+                  (g) => `
+                <div class="agy-ocean-group-lbl">${g.title}</div>
+                <div class="agy-ocean-presets-grid">
+                  ${g.keys
+                    .map((k) => {
+                      const p = oceanPresets[k];
+                      if (!p) return "";
+                      return `<button type="button" class="agy-mini-btn${state.oceanPreset === k && !state.oceanCfg ? " primary" : ""}" data-ocean-preset="${k}" title="${p.tip}">${p.label}</button>`;
+                    })
+                    .join("")}
+                </div>`
+                )
+                .join("")}
+              <div class="agy-ocean-desc" id="agy-ocean-preset-desc">${state.oceanPreset && !state.oceanCfg ? initOceanMeta.tip : "自定义海况中 · 可点右上角「微调」继续调整"}</div>
+            </div>
+            <div class="agy-studio-sec-label">深色动态场景</div>
             <div class="agy-studio-grid">
               ${SCENES_DARK.map(
                 (s) =>
                   `<button type="button" class="agy-scene-btn" data-scene-id="${s.id}">${s.label}</button>`
               ).join("")}
             </div>
-            <div class="agy-studio-sec-label">浅色雅致 / 壁纸与纯色</div>
+            <div class="agy-studio-sec-label">昼夜与浅色雅致</div>
             <div class="agy-studio-grid">
-              ${SCENES_LIGHT_AND_BASE.map(
+              ${SCENES_DAY_LIGHT.map(
+                (s) =>
+                  `<button type="button" class="agy-scene-btn" data-scene-id="${s.id}">${s.label}</button>`
+              ).join("")}
+            </div>
+            <div class="agy-studio-sec-label">壁纸与纯净模式</div>
+            <div class="agy-studio-grid">
+              ${SCENES_BASE.map(
                 (s) =>
                   `<button type="button" class="agy-scene-btn" data-scene-id="${s.id}">${s.label}</button>`
               ).join("")}
@@ -3794,27 +3583,55 @@
                 <label><input type="checkbox" id="agy-fx-scene-cb" ${isSceneFxEnabled(state.scene) ? "checked" : ""}/> <span id="agy-fx-scene-label">${SCENE_FX_META[state.scene] || "⚡ 主题特效"}</span></label>
               </div>
               <div class="agy-ocean-lab" id="agy-ocean-lab" style="${state.scene === "opensea" ? "display:flex" : "display:none"}">
-                <div class="agy-ocean-presets">
-                  <button type="button" class="agy-mini-btn" id="agy-ocean-calm">01 平静</button>
-                  <button type="button" class="agy-mini-btn" id="agy-ocean-sunset">02 夕阳</button>
-                  <button type="button" class="agy-mini-btn" id="agy-ocean-high">03 高海况</button>
-                  <button type="button" class="agy-mini-btn" id="agy-ocean-storm">04 雷暴</button>
+                <div class="agy-ocean-lab-head">
+                  <span>远海海况微调</span>
+                  <button type="button" class="agy-mini-btn" id="agy-ocean-goto-presets">12 套预设 ↗</button>
                 </div>
                 <label class="agy-slider-row">
-                  <span>波浪大小</span>
-                  <input type="range" id="agy-sl-wave" min="10" max="100" step="2" value="${state.oceanWave}" />
-                  <em id="agy-val-wave">${state.oceanWave}</em>
+                  <span>风浪强度</span>
+                  <input type="range" id="agy-sl-wave" min="10" max="100" step="2" value="${initOceanWave}" />
+                  <em id="agy-val-wave">${initOceanWave}</em>
                 </label>
                 <label class="agy-slider-row">
                   <span>日光时刻</span>
-                  <input type="range" id="agy-sl-daylight" min="0" max="100" step="2" value="${state.oceanDaylight}" />
-                  <em id="agy-val-daylight">${state.oceanDaylight < 35 ? "黄昏" : state.oceanDaylight < 65 ? "金色" : "午后"}</em>
+                  <input type="range" id="agy-sl-daylight" min="0" max="100" step="2" value="${Math.round(initOcean.daylight)}" />
+                  <em id="agy-val-daylight">${initOcean.daylight < 10 ? "暮色" : initOcean.daylight < 35 ? "黄昏" : initOcean.daylight < 65 ? "微光" : "日间"}</em>
                 </label>
                 <label class="agy-slider-row">
                   <span>海上闪电</span>
-                  <input type="range" id="agy-sl-lightning" min="0" max="100" step="5" value="${state.oceanLightning}" />
-                  <em id="agy-val-lightning">${state.oceanLightning <= 0 ? "关" : state.oceanLightning < 35 ? "远雷" : state.oceanLightning < 70 ? "阵雷" : "风暴"}</em>
+                  <input type="range" id="agy-sl-lightning" min="0" max="100" step="5" value="${Math.round(initOcean.lightning)}" />
+                  <em id="agy-val-lightning">${initOcean.lightning <= 0 ? "关" : initOcean.lightning < 35 ? "远雷" : initOcean.lightning < 70 ? "阵雷" : "风暴"}</em>
                 </label>
+                <div class="agy-toggles agy-ocean-toggles">
+                  <label><input type="checkbox" id="agy-oc-clouds" ${initOcean.useClouds !== false ? "checked" : ""}/> ☁️ 云天倒影</label>
+                  <label><input type="checkbox" id="agy-oc-foam" ${initOcean.useJacobianFoam !== false ? "checked" : ""}/> 🫧 碎浪白沫</label>
+                  <label><input type="checkbox" id="agy-oc-ripple" ${initOcean.useRippleSim !== false ? "checked" : ""}/> 💧 鼠标拨水</label>
+                  <label><input type="checkbox" id="agy-oc-shallow" ${initOcean.shallowMode ? "checked" : ""}/> 🏝️ 深礁焦散</label>
+                </div>
+                <details class="agy-ocean-adv">
+                  <summary>🎛️ 进阶海况参数</summary>
+                  <div class="agy-ocean-adv-body">
+                    <select id="agy-oc-palette" class="agy-select">
+                      <option value="northsea">🌊 北海冷石板</option>
+                      <option value="deep">🌑 深渊风暴墨蓝</option>
+                      <option value="tropical">☀️ 晴空深钴碧海</option>
+                      <option value="moonlight">🌙 子夜深蓝月海</option>
+                      <option value="arctic">🧊 冰岛玄武冷钢</option>
+                      <option value="amber_dusk">🌅 琥珀绯红暮色</option>
+                      <option value="aurora">🌌 极地青绿极光</option>
+                      <option value="jade_mist">🌫️ 东方青岚晨雾</option>
+                    </select>
+                    <label class="agy-slider-row"><span>风速</span><input type="range" id="agy-oc-windSpeed" min="3" max="25" step="0.5" /><em id="agy-ocv-windSpeed"></em></label>
+                    <label class="agy-slider-row"><span>浪高倍率</span><input type="range" id="agy-oc-waveHeight" min="0.25" max="1.9" step="0.05" /><em id="agy-ocv-waveHeight"></em></label>
+                    <label class="agy-slider-row"><span>浪峰陡度</span><input type="range" id="agy-oc-choppiness" min="0.1" max="1.7" step="0.05" /><em id="agy-ocv-choppiness"></em></label>
+                    <label class="agy-slider-row"><span>风向角</span><input type="range" id="agy-oc-windDir" min="-60" max="60" step="2" /><em id="agy-ocv-windDir"></em></label>
+                    <label class="agy-slider-row"><span>海流速度</span><input type="range" id="agy-oc-timeSpeed" min="0" max="1.8" step="0.05" /><em id="agy-ocv-timeSpeed"></em></label>
+                    <label class="agy-slider-row"><span>云层覆盖</span><input type="range" id="agy-oc-cloudCover" min="0" max="100" step="2" /><em id="agy-ocv-cloudCover"></em></label>
+                    <label class="agy-slider-row"><span>水光强度</span><input type="range" id="agy-oc-specStrength" min="0.2" max="2.0" step="0.05" /><em id="agy-ocv-specStrength"></em></label>
+                    <label class="agy-slider-row"><span>机位高度</span><input type="range" id="agy-oc-camHeight" min="2.5" max="12.0" step="0.2" /><em id="agy-ocv-camHeight"></em></label>
+                    <label class="agy-slider-row"><span>俯仰角度</span><input type="range" id="agy-oc-camPitch" min="-0.38" max="-0.08" step="0.005" /><em id="agy-ocv-camPitch"></em></label>
+                  </div>
+                </details>
               </div>
             </div>
           </div>
@@ -3969,7 +3786,8 @@
       state.customAccent = "";
       applyAccentOverride("");
       const picker = root.querySelector("#agy-accent-picker");
-      const defaultHex = (SCENE_COLORS[state.scene] && SCENE_COLORS[state.scene][0]) || "#22d3ee";
+      const oceanAccent = state.scene === "opensea" ? getOceanPresetMeta(state.oceanPreset || "northsea").accent : "";
+      const defaultHex = oceanAccent || (SCENE_COLORS[state.scene] && SCENE_COLORS[state.scene][0]) || "#22d3ee";
       if (picker) picker.value = defaultHex;
       if (state.scene === "wallpaper" && state.autoAccent) {
         sampleWallpaperAccent();
@@ -4010,14 +3828,7 @@
       setSlider("#agy-sl-blur", "#agy-val-blur", state.blur, (v) => `${v}px`);
       setSlider("#agy-sl-keyvol", "#agy-val-keyvol", state.keyVol, (v) => `${Math.round(v * 100)}%`);
       setSlider("#agy-sl-vol", "#agy-val-vol", state.ambientVol, (v) => `${Math.round(v * 100)}%`);
-      setSlider("#agy-sl-wave", "#agy-val-wave", state.oceanWave, (v) => `${v}`);
-      setSlider("#agy-sl-daylight", "#agy-val-daylight", state.oceanDaylight, (v) =>
-        v < 35 ? "黄昏" : v < 65 ? "金色" : "午后"
-      );
-      setSlider("#agy-sl-lightning", "#agy-val-lightning", state.oceanLightning, (v) =>
-        v <= 0 ? "关" : v < 35 ? "远雷" : v < 70 ? "阵雷" : "风暴"
-      );
-      syncOceanPresetHighlight();
+      syncOceanUI();
 
       const setCb = (id, checked) => {
         const cb = root.querySelector(id);
@@ -4182,66 +3993,169 @@
       saveState();
     });
 
-    // 远海海平线专属「潮汐实验台」控件（平静 / 夕阳 / 高海况 / 雷暴预设 + 波浪大小 + 日光时刻 + 海上闪电）
+    // 远海海平线：12 套预设卡片 + 常用三滑块 + 4 项视觉开关 + 进阶微调抽屉
     const slWave = root.querySelector("#agy-sl-wave");
     const valWave = root.querySelector("#agy-val-wave");
     const slDay = root.querySelector("#agy-sl-daylight");
     const valDay = root.querySelector("#agy-val-daylight");
     const slLight = root.querySelector("#agy-sl-lightning");
     const valLight = root.querySelector("#agy-val-lightning");
-    const btnCalm = root.querySelector("#agy-ocean-calm");
-    const btnSunset = root.querySelector("#agy-ocean-sunset");
-    const btnHigh = root.querySelector("#agy-ocean-high");
-    const btnStorm = root.querySelector("#agy-ocean-storm");
-    const fmtDaylight = (v) => (v < 35 ? "黄昏" : v < 65 ? "金色" : "午后");
+    const oceanDescEl = root.querySelector("#agy-ocean-preset-desc");
+    const ocPalSel = root.querySelector("#agy-oc-palette");
+    const fmtDaylight = (v) => (v < 10 ? "暮色" : v < 35 ? "黄昏" : v < 65 ? "微光" : "日间");
     const fmtLightning = (v) => (v <= 0 ? "关" : v < 35 ? "远雷" : v < 70 ? "阵雷" : "风暴");
-    const syncOceanPresetHighlight = () => {
-      const w = Number(state.oceanWave);
-      const d = Number(state.oceanDaylight);
-      const l = Number(state.oceanLightning);
-      if (btnCalm) btnCalm.classList.toggle("primary", w <= 26 && d >= 55 && l < 65);
-      if (btnSunset) btnSunset.classList.toggle("primary", d < 38 && l < 60);
-      if (btnHigh) btnHigh.classList.toggle("primary", w >= 70 && d >= 38 && l < 65);
-      if (btnStorm) btnStorm.classList.toggle("primary", l >= 65);
+
+    const OCEAN_ADV_SLIDERS = {
+      windSpeed: (v) => `${Number(v).toFixed(1)}`,
+      waveHeight: (v) => `${Number(v).toFixed(2)}×`,
+      choppiness: (v) => `${Number(v).toFixed(2)}`,
+      windDir: (v) => `${Math.round(v)}°`,
+      timeSpeed: (v) => (Number(v) <= 0 ? "暂停" : `${Number(v).toFixed(2)}×`),
+      cloudCover: (v) => `${Math.round(v)}%`,
+      specStrength: (v) => `${Math.round(v * 100)}%`,
+      camHeight: (v) => `${Number(v).toFixed(1)}m`,
+      camPitch: (v) => `${Math.round((v * 180) / Math.PI)}°`,
     };
-    const applyOceanPreset = (wave, daylight, lightning) => {
-      state.oceanWave = wave;
-      state.oceanDaylight = daylight;
-      state.oceanLightning = lightning;
-      if (slWave) slWave.value = String(wave);
-      if (valWave) valWave.textContent = String(wave);
-      if (slDay) slDay.value = String(daylight);
-      if (valDay) valDay.textContent = fmtDaylight(daylight);
-      if (slLight) slLight.value = String(lightning);
-      if (valLight) valLight.textContent = fmtLightning(lightning);
-      syncOceanPresetHighlight();
-      applyStateToDOM();
-      saveState();
+
+    const syncOceanUI = () => {
+      const oc = getOceanCfg();
+      const waveVal = waveStrengthFromOceanCfg(oc);
+      state.oceanWave = waveVal;
+      state.oceanDaylight = Math.round(oc.daylight ?? 78);
+      state.oceanLightning = Math.round(oc.lightning ?? 25);
+
+      if (slWave) slWave.value = String(waveVal);
+      if (valWave) valWave.textContent = String(waveVal);
+      if (slDay) slDay.value = String(state.oceanDaylight);
+      if (valDay) valDay.textContent = fmtDaylight(state.oceanDaylight);
+      if (slLight) slLight.value = String(state.oceanLightning);
+      if (valLight) valLight.textContent = fmtLightning(state.oceanLightning);
+
+      const cbClouds = root.querySelector("#agy-oc-clouds");
+      const cbFoam = root.querySelector("#agy-oc-foam");
+      const cbRipple = root.querySelector("#agy-oc-ripple");
+      const cbShallow = root.querySelector("#agy-oc-shallow");
+      if (cbClouds) cbClouds.checked = oc.useClouds !== false;
+      if (cbFoam) cbFoam.checked = oc.useJacobianFoam !== false;
+      if (cbRipple) cbRipple.checked = oc.useRippleSim !== false;
+      if (cbShallow) cbShallow.checked = Boolean(oc.shallowMode);
+      if (ocPalSel) ocPalSel.value = oc.palette || "northsea";
+
+      for (const [k, fmt] of Object.entries(OCEAN_ADV_SLIDERS)) {
+        const el = root.querySelector(`#agy-oc-${k}`);
+        const out = root.querySelector(`#agy-ocv-${k}`);
+        if (el && oc[k] !== undefined) el.value = String(oc[k]);
+        if (out && oc[k] !== undefined) out.textContent = fmt(oc[k]);
+      }
+
+      const isCleanPreset = Boolean(state.oceanPreset && !state.oceanCfg);
+      root.querySelectorAll("[data-ocean-preset]").forEach((btn) => {
+        btn.classList.toggle("primary", isCleanPreset && btn.getAttribute("data-ocean-preset") === state.oceanPreset);
+      });
+      if (oceanDescEl) {
+        oceanDescEl.textContent = isCleanPreset
+          ? getOceanPresetMeta(state.oceanPreset).tip
+          : "自定义海况中 · 可在「✨ 动效」页继续微调";
+      }
     };
+
+    root.querySelectorAll("[data-ocean-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const presetId = btn.getAttribute("data-ocean-preset");
+        if (!presetId) return;
+        state.oceanPreset = presetId;
+        state.oceanCfg = null;
+        if (state.scene !== "opensea") {
+          state.scene = "opensea";
+          triggerSceneMorph();
+          syncButtons();
+        }
+        syncOceanUI();
+        applyStateToDOM();
+        saveState();
+      });
+    });
+
+    const btnGotoFx = root.querySelector("#agy-ocean-goto-fx");
+    if (btnGotoFx) {
+      btnGotoFx.addEventListener("click", () => {
+        const fxTab = root.querySelector('.agy-tab-btn[data-tab="fx"]');
+        if (fxTab) fxTab.click();
+        const tabBody = root.querySelector(".agy-tab-body");
+        if (tabBody) tabBody.scrollTop = tabBody.scrollHeight;
+      });
+    }
+    const btnGotoPresets = root.querySelector("#agy-ocean-goto-presets");
+    if (btnGotoPresets) {
+      btnGotoPresets.addEventListener("click", () => {
+        const scenesTab = root.querySelector('.agy-tab-btn[data-tab="scenes"]');
+        if (scenesTab) scenesTab.click();
+        const tabBody = root.querySelector(".agy-tab-body");
+        if (tabBody) tabBody.scrollTop = 0;
+      });
+    }
+
     slWave.addEventListener("input", () => {
-      state.oceanWave = Number(slWave.value);
-      valWave.textContent = String(state.oceanWave);
-      syncOceanPresetHighlight();
+      const w = Number(slWave.value);
+      const t = (w - 10) / 90;
+      const oc = ensureOceanCfgMutable();
+      oc.windSpeed = Number((4.2 + t * 18.8).toFixed(1));
+      oc.waveHeight = Number((0.34 + t * 1.24).toFixed(2));
+      oc.choppiness = Number((0.36 + t * 1.16).toFixed(2));
+      oc.foamThreshold = Number((0.42 + t * 0.4).toFixed(2));
+      syncOceanUI();
       saveState();
     });
     slDay.addEventListener("input", () => {
-      state.oceanDaylight = Number(slDay.value);
-      valDay.textContent = fmtDaylight(state.oceanDaylight);
-      syncOceanPresetHighlight();
+      const oc = ensureOceanCfgMutable();
+      oc.daylight = Number(slDay.value);
+      syncOceanUI();
       applyStateToDOM();
       saveState();
     });
     slLight.addEventListener("input", () => {
-      state.oceanLightning = Number(slLight.value);
-      valLight.textContent = fmtLightning(state.oceanLightning);
-      syncOceanPresetHighlight();
+      const oc = ensureOceanCfgMutable();
+      oc.lightning = Number(slLight.value);
+      syncOceanUI();
       saveState();
     });
-    btnCalm.addEventListener("click", () => applyOceanPreset(18, 78, 35));
-    btnSunset.addEventListener("click", () => applyOceanPreset(44, 14, 0));
-    btnHigh.addEventListener("click", () => applyOceanPreset(82, 72, 25));
-    btnStorm.addEventListener("click", () => applyOceanPreset(86, 66, 85));
-    syncOceanPresetHighlight();
+
+    const bindOceanCheck = (sel, key, alsoKey) => {
+      const cb = root.querySelector(sel);
+      if (!cb) return;
+      cb.addEventListener("change", () => {
+        const oc = ensureOceanCfgMutable();
+        oc[key] = cb.checked;
+        if (alsoKey) oc[alsoKey] = cb.checked;
+        syncOceanUI();
+        saveState();
+      });
+    };
+    bindOceanCheck("#agy-oc-clouds", "useClouds");
+    bindOceanCheck("#agy-oc-foam", "useJacobianFoam", "useSubsurfaceVeil");
+    bindOceanCheck("#agy-oc-ripple", "useRippleSim");
+    bindOceanCheck("#agy-oc-shallow", "shallowMode");
+
+    if (ocPalSel) {
+      ocPalSel.addEventListener("change", () => {
+        const oc = ensureOceanCfgMutable();
+        oc.palette = ocPalSel.value;
+        syncOceanUI();
+        applyStateToDOM();
+        saveState();
+      });
+    }
+    for (const [k] of Object.entries(OCEAN_ADV_SLIDERS)) {
+      const el = root.querySelector(`#agy-oc-${k}`);
+      if (!el) continue;
+      el.addEventListener("input", () => {
+        const oc = ensureOceanCfgMutable();
+        oc[k] = Number(el.value);
+        syncOceanUI();
+        saveState();
+      });
+    }
+    syncOceanUI();
     root.querySelector("#agy-fx-aipulse").addEventListener("change", (e) => {
       state.aiPulse = e.target.checked;
       applyStateToDOM();
@@ -4339,6 +4253,7 @@
       }
       device = null;
     }
+    openSeaEngine = null;
     document.removeEventListener("visibilitychange", onVisibilityChange);
     clearWallpaperElement();
     if (wallpaperObjectUrl) {
@@ -4365,6 +4280,7 @@
       "data-magnetic",
       "data-wp-filter",
       "data-ocean-sunset",
+      "data-ocean-mood",
     ].forEach((attr) => html.removeAttribute(attr));
     html.classList.remove("agy-scene-morphing");
     [
@@ -4435,9 +4351,10 @@
       });
     }
 
-    window.__agyLoadedScenes = Object.keys(pipelines);
+    window.__agyLoadedScenes = OPENSEA_MOD ? ["opensea", ...Object.keys(pipelines)] : Object.keys(pipelines);
     const startTime = performance.now();
     let lastGpuFrame = 0;
+    let lastOceanNow = 0;
     let lastFxFrame = 0;
 
     const frame = (now) => {
@@ -4456,8 +4373,12 @@
         renderFxOverlay();
       }
 
-      const activePipeline = pipelines[state.scene];
-      if (!activePipeline) return;
+      const isOpenSea = state.scene === "opensea" && Boolean(OPENSEA_MOD);
+      const activePipeline = isOpenSea ? null : pipelines[state.scene];
+      if (!isOpenSea && !activePipeline) {
+        lastOceanNow = 0;
+        return;
+      }
 
       const minInterval = isIdle ? 50 : state.ecoMode ? 33.3 : 0;
       if (minInterval > 0 && now - lastGpuFrame < minInterval) return;
@@ -4466,6 +4387,30 @@
       mouseX += (targetMouseX - mouseX) * 0.06;
       mouseY += (targetMouseY - mouseY) * 0.06;
       aiBusySmooth += (aiBusyTarget - aiBusySmooth) * 0.05;
+
+      if (isOpenSea) {
+        // 懒初始化：仅在首次切入远海海平线时分配多级联海洋 Compute 资源，切离后 0% 算力占用
+        if (!openSeaEngine) {
+          openSeaEngine = OPENSEA_MOD.createEngine(device, format);
+        }
+        const frameDt = lastOceanNow > 0 ? Math.min(0.05, Math.max(0.001, (now - lastOceanNow) * 0.001)) : 0.016;
+        lastOceanNow = now;
+        const oc = getOceanCfg();
+        const encoder = device.createCommandEncoder();
+        openSeaEngine.render(encoder, gpuCtx.getCurrentTexture().createView(), {
+          ...oc,
+          width: bgCanvas.width,
+          height: bgCanvas.height,
+          mouseX,
+          mouseY,
+          dt: frameDt,
+          fxEnabled: isSceneFxEnabled("opensea"),
+        });
+        device.queue.submit([encoder.finish()]);
+        return;
+      }
+
+      lastOceanNow = 0;
       const nowDate = new Date();
       const dayTime = nowDate.getHours() + nowDate.getMinutes() / 60 + nowDate.getSeconds() / 3600;
 
@@ -4477,12 +4422,9 @@
       uniformData[5] = isSceneFxEnabled(state.scene) ? 1.0 : 0.0;
       uniformData[6] = aiBusySmooth;
       uniformData[7] = dayTime;
-      const oceanWaveVal = Number.isFinite(Number(state.oceanWave)) ? Number(state.oceanWave) : 18;
-      const oceanDayVal = Number.isFinite(Number(state.oceanDaylight)) ? Number(state.oceanDaylight) : 78;
-      const oceanLightVal = Number.isFinite(Number(state.oceanLightning)) ? Number(state.oceanLightning) : 35;
-      uniformData[8] = oceanWaveVal / 100;
-      uniformData[9] = oceanDayVal / 100;
-      uniformData[10] = oceanLightVal / 100;
+      uniformData[8] = 0.0;
+      uniformData[9] = 0.0;
+      uniformData[10] = 0.0;
       uniformData[11] = 0.0;
       device.queue.writeBuffer(uniformBuffer, 0, uniformData);
 

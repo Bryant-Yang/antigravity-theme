@@ -115,6 +115,15 @@ function cdpEval(wsUrl, expression) {
   });
 }
 
+function isAntigravityPageTarget(t) {
+  if (!t || t.type !== "page" || !t.webSocketDebuggerUrl) return false;
+  const url = String(t.url || "");
+  if (!/^https?:\/\/(127\.0\.0\.1|localhost):\d+\//.test(url)) return false;
+  const title = String(t.title || "").trim();
+  if (/(?:^|\s-\s)Antigravity$/i.test(title)) return true;
+  return title === "" && /^https?:\/\/(127\.0\.0\.1|localhost):\d+\/($|\?|c\/|home\b|settings\b|plugins\b|automations\b)/.test(url);
+}
+
 async function ensureInjectedOnPort(port) {
   let list;
   try {
@@ -127,20 +136,15 @@ async function ensureInjectedOnPort(port) {
     return;
   }
 
-  const pages = list.filter(
-    (t) =>
-      t.type === "page" &&
-      t.webSocketDebuggerUrl &&
-      /^https:\/\/127\.0\.0\.1:\d+\//.test(String(t.url || ""))
-  );
+  const pages = list.filter(isAntigravityPageTarget);
 
   for (const page of pages) {
     try {
-      const mounted = await cdpEval(
+      const probe = await cdpEval(
         page.webSocketDebuggerUrl,
-        `Boolean(document.getElementById("warm-atelier-theme") && document.getElementById("agy-theme-studio-root"))`
+        `({ isShell: Boolean(document.body?.classList.contains("theme-standalone") || document.querySelector("[data-main-content-body], [data-testid='sidebar-split']")), mounted: Boolean(document.getElementById("warm-atelier-theme") && document.getElementById("agy-theme-studio-root")) })`
       );
-      if (mounted) continue;
+      if (!probe || !probe.isShell || probe.mounted) continue;
 
       if (!fs.existsSync(CSS_PATH) || !fs.existsSync(STUDIO_PATH)) continue;
       // 直接复用 agy-theme.mjs inject，确保逻辑完全一致

@@ -1183,11 +1183,43 @@ html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-sunset="on"] {
   --sidebar-secondary: rgba(243, 154, 124, 0.16) !important;
   --border: rgba(255, 200, 176, 0.16) !important;
 }
+html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-mood="aurora"] {
+  --atelier-accent: #6ee7c8;
+  --primary: #6ee7c8 !important;
+  --link: #99f6e4 !important;
+  --focus-ring-color: #6ee7c8 !important;
+  --sidebar-secondary: rgba(110, 231, 200, 0.15) !important;
+  --border: rgba(167, 243, 208, 0.15) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-mood="jade"] {
+  --atelier-accent: #7dd8c4;
+  --primary: #7dd8c4 !important;
+  --link: #a7f3d0 !important;
+  --focus-ring-color: #7dd8c4 !important;
+  --sidebar-secondary: rgba(125, 216, 196, 0.15) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-mood="arctic"] {
+  --atelier-accent: #a5dff5;
+  --primary: #a5dff5 !important;
+  --link: #bae6fd !important;
+  --focus-ring-color: #a5dff5 !important;
+  --sidebar-secondary: rgba(165, 223, 245, 0.15) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-mood="night"] {
+  --atelier-accent: #93c5fd;
+  --primary: #93c5fd !important;
+  --link: #bfdbfe !important;
+  --focus-ring-color: #93c5fd !important;
+  --sidebar-secondary: rgba(147, 197, 253, 0.15) !important;
+}
 html[data-cosmic-bg="on"][data-scene="opensea"] body::before {
   background: linear-gradient(90deg, rgba(127, 214, 210, 0.72) 0%, rgba(127, 214, 210, 0.22) 42%, transparent 100%) !important;
 }
 html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-sunset="on"] body::before {
   background: linear-gradient(90deg, rgba(243, 154, 124, 0.8) 0%, rgba(255, 208, 153, 0.32) 48%, transparent 100%) !important;
+}
+html[data-cosmic-bg="on"][data-scene="opensea"][data-ocean-mood="aurora"] body::before {
+  background: linear-gradient(90deg, rgba(110, 231, 200, 0.76) 0%, rgba(139, 92, 246, 0.28) 52%, transparent 100%) !important;
 }
 html[data-cosmic-bg="on"][data-scene="opensea"] [data-testid="sidebar-split"] .contents > .bg-sidebar {
   background: rgba(14, 21, 26, max(0.46, var(--studio-glass-alpha, 0.24))) !important;
@@ -1953,12 +1985,86 @@ html[data-zen-mode="on"] [data-testid="sidebar-split"] > :first-child {
   padding: 6px 10px;
 }
 
-/* 远海海平线专属「潮汐实验台」控件样式（呼应 Open Sea 航海仪器角标与夕阳日光渐进条） */
+/* 远海海平线专属：场景页 12 套预设卡片 + 动效页精细调参抽屉 */
+#agy-theme-studio-root .agy-ocean-presets-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0 0 6px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: linear-gradient(155deg, rgba(7, 22, 29, 0.76), rgba(4, 13, 19, 0.86));
+  border: 1px solid rgba(143, 233, 228, 0.24);
+  box-shadow: inset 0 1px 0 rgba(223, 247, 244, 0.1);
+}
+
+#agy-theme-studio-root .agy-ocean-presets-card::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 14px;
+  height: 14px;
+  border-top: 1.5px solid #8fe9e4;
+  border-right: 1.5px solid #8fe9e4;
+  border-top-right-radius: 10px;
+  pointer-events: none;
+}
+
+#agy-theme-studio-root .agy-ocean-card-head,
+#agy-theme-studio-root .agy-ocean-lab-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #9be4e1;
+}
+
+#agy-theme-studio-root .agy-ocean-card-head .agy-mini-btn,
+#agy-theme-studio-root .agy-ocean-lab-head .agy-mini-btn {
+  padding: 2.5px 6px;
+  font-size: 10px;
+}
+
+#agy-theme-studio-root .agy-ocean-group-lbl {
+  font-size: 9.5px;
+  color: rgba(162, 202, 210, 0.82);
+  margin-top: 2px;
+  letter-spacing: 0.03em;
+}
+
+#agy-theme-studio-root .agy-ocean-presets-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+#agy-theme-studio-root .agy-ocean-presets-grid .agy-mini-btn {
+  padding: 4.5px 3px;
+  text-align: center;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+#agy-theme-studio-root .agy-ocean-desc {
+  margin-top: 2px;
+  padding: 4.5px 7px;
+  border-radius: 6px;
+  background: rgba(127, 214, 210, 0.08);
+  border: 1px solid rgba(127, 214, 210, 0.16);
+  font-size: 10px;
+  line-height: 1.4;
+  color: #b4d5dc;
+}
+
 #agy-theme-studio-root .agy-ocean-lab {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   margin-top: 6px;
   padding: 9px 10px;
   border-radius: 10px;
@@ -1980,16 +2086,46 @@ html[data-zen-mode="on"] [data-testid="sidebar-split"] > :first-child {
   pointer-events: none;
 }
 
-#agy-theme-studio-root .agy-ocean-presets {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 4px;
+#agy-theme-studio-root .agy-ocean-toggles {
+  margin-top: 2px;
 }
 
-#agy-theme-studio-root .agy-ocean-presets .agy-mini-btn {
-  padding: 5px 2px;
-  text-align: center;
+#agy-theme-studio-root details.agy-ocean-adv {
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  padding-top: 6px;
+  margin-top: 1px;
+}
+
+#agy-theme-studio-root details.agy-ocean-adv > summary {
+  list-style: none;
+  cursor: pointer;
   font-size: 10.5px;
+  font-weight: 600;
+  color: #9be4e1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+#agy-theme-studio-root details.agy-ocean-adv > summary::-webkit-details-marker {
+  display: none;
+}
+
+#agy-theme-studio-root details.agy-ocean-adv > summary::after {
+  content: "▸ 展开";
+  font-size: 10px;
+  color: rgba(162, 202, 210, 0.8);
+}
+
+#agy-theme-studio-root details.agy-ocean-adv[open] > summary::after {
+  content: "▾ 收起";
+}
+
+#agy-theme-studio-root .agy-ocean-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
 }
 
 #agy-theme-studio-root #agy-sl-daylight {
