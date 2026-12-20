@@ -1579,6 +1579,13 @@ html[data-ai-pulse-enabled="on"][data-ai-busy="true"] [data-testid="agent-input-
   user-select: none;
 }
 
+#agy-theme-studio-root[data-custom-pos="true"] {
+  left: var(--studio-fab-x, 20px) !important;
+  top: var(--studio-fab-y, 20px) !important;
+  right: auto !important;
+  bottom: auto !important;
+}
+
 #agy-theme-studio-root .agy-studio-fab {
   appearance: none;
   border: 1px solid color-mix(in srgb, var(--primary) 48%, rgba(255, 255, 255, 0.2));
@@ -1590,7 +1597,9 @@ html[data-ai-pulse-enabled="on"][data-ai-busy="true"] [data-testid="agent-input-
   font-weight: 600;
   padding: 6px 12px;
   border-radius: 999px;
-  cursor: pointer;
+  cursor: grab;
+  touch-action: none;
+  white-space: nowrap;
   box-shadow: 0 6px 22px rgba(0, 0, 0, 0.45), 0 0 14px color-mix(in srgb, var(--primary) 28%, transparent);
   transition: transform 130ms ease, border-color 150ms ease, box-shadow 150ms ease;
 }
@@ -1599,6 +1608,14 @@ html[data-ai-pulse-enabled="on"][data-ai-busy="true"] [data-testid="agent-input-
   transform: translateY(-1px);
   border-color: var(--primary);
   box-shadow: 0 8px 26px rgba(0, 0, 0, 0.52), 0 0 20px color-mix(in srgb, var(--primary) 45%, transparent);
+}
+
+#agy-theme-studio-root[data-dragging="true"] .agy-studio-fab {
+  cursor: grabbing !important;
+  border-color: var(--primary) !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58), 0 0 24px color-mix(in srgb, var(--primary) 54%, transparent) !important;
+  transform: scale(1.03) !important;
+  transition: box-shadow 120ms ease, border-color 120ms ease !important;
 }
 
 #agy-theme-studio-root .agy-studio-panel {
@@ -2476,7 +2493,7 @@ html.agy-scene-morphing #agy-wallpaper-media {
 }
 
 /* 19.2 关键控件磁吸微动交互（Magnetic Micro-Physics，默认开启） */
-html[data-magnetic="on"] #agy-theme-studio-root .agy-studio-fab,
+html[data-magnetic="on"] #agy-theme-studio-root:not([data-dragging="true"]) .agy-studio-fab,
 html[data-magnetic="on"] [data-testid="new-conversation-button"],
 html[data-magnetic="on"] [data-testid="settings-button"],
 html[data-magnetic="on"] [data-testid="agent-input-box"] [data-testid="input-send-button"],
@@ -2487,7 +2504,7 @@ html[data-magnetic="on"] [data-testid="agent-input-box"] button[aria-label*="Sen
   will-change: transform;
 }
 
-html[data-magnetic="on"] #agy-theme-studio-root .agy-studio-fab:active,
+html[data-magnetic="on"] #agy-theme-studio-root:not([data-dragging="true"]) .agy-studio-fab:active,
 html[data-magnetic="on"] [data-testid="new-conversation-button"]:active,
 html[data-magnetic="on"] [data-testid="settings-button"]:active,
 html[data-magnetic="on"] [data-testid="agent-input-box"] [data-testid="input-send-button"]:active,

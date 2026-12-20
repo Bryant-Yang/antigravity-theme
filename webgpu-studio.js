@@ -70,6 +70,7 @@
     wpAutoRotate: false,
     zenMode: false,
     pomoMinutes: 25,
+    fabPos: null, // 自定义悬浮按钮位置 { ax: "left"|"right", ay: "top"|"bottom", ox, oy }，null 为默认右下角
     panelOpen: false,
   };
 
@@ -2084,6 +2085,8 @@
     }
   }
 
+  let syncFabLayout = null;
+
   function resizeCanvases() {
     // 远海海平线保持 1.25x~1.6x 精细分辨率，兼顾高帧率与丝滑微浪
     const maxDpr = state.scene === "opensea" ? (state.ecoMode ? 1.25 : 1.6) : state.ecoMode ? 0.85 : 1.5;
@@ -2099,6 +2102,7 @@
     if (fxCanvas.width !== fw || fxCanvas.height !== fh) {
       fxCanvas.width = fw;
       fxCanvas.height = fh;
+      if (typeof syncFabLayout === "function") syncFabLayout();
     }
   }
 
@@ -2536,6 +2540,7 @@
     const fab = document.querySelector(`#${UI_ROOT_ID} .agy-studio-fab`);
     if (fab) {
       fab.textContent = pomoRunning ? `🍅 ${formatMMSS(pomoRemainSec)}` : "✦ 主题";
+      if (typeof syncFabLayout === "function") syncFabLayout();
     }
   }
 
@@ -2744,6 +2749,14 @@
     const nodes = document.querySelectorAll(MAGNETIC_SELECTOR);
     for (let i = 0; i < nodes.length; i += 1) {
       const el = nodes[i];
+      if (el.closest && el.closest(`#${UI_ROOT_ID}[data-dragging="true"]`)) {
+        if (el.dataset.magActive === "1") {
+          el.style.setProperty("--mag-x", "0px");
+          el.style.setProperty("--mag-y", "0px");
+          el.dataset.magActive = "0";
+        }
+        continue;
+      }
       const r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
       const cx = r.left + r.width * 0.5;
@@ -3677,7 +3690,7 @@
           </div>
         </div>
       </div>
-      <button type="button" class="agy-studio-fab" title="切换主题与特效">✦ 主题</button>
+      <button type="button" class="agy-studio-fab" title="点击打开主题工坊 · 拖动可移动位置 · 右键回右下角">✦ 主题</button>
     `;
 
     document.body.appendChild(root);
@@ -3685,6 +3698,178 @@
     const panel = root.querySelector(".agy-studio-panel");
     const fab = root.querySelector(".agy-studio-fab");
     const closeBtn = root.querySelector(".agy-studio-close");
+
+    // 自由拖动悬浮按钮 + 智能计算面板展开方向（避免拖到边角时面板裁出视口）
+    const FAB_EDGE_PAD = 10;
+    const PANEL_EDGE_PAD = 12;
+    const PANEL_GAP = 10;
+
+    const getFabMetrics = () => ({
+      w: fab.offsetWidth || 72,
+      h: fab.offsetHeight || 30,
+      vw: window.innerWidth || 1280,
+      vh: window.innerHeight || 800,
+    });
+
+    const clampFabCoords = (x, y) => {
+      const { w, h, vw, vh } = getFabMetrics();
+      return {
+        x: Math.max(FAB_EDGE_PAD, Math.min(Math.max(FAB_EDGE_PAD, vw - w - FAB_EDGE_PAD), x)),
+        y: Math.max(FAB_EDGE_PAD, Math.min(Math.max(FAB_EDGE_PAD, vh - h - FAB_EDGE_PAD), y)),
+      };
+    };
+
+    const positionPanel = () => {
+      if (!state.panelOpen) return;
+      const r = root.getBoundingClientRect();
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const panelW = panel.offsetWidth || 322;
+
+      // 水平方向：优先与按钮右对齐，超出左侧则左对齐，再极端窄窗口直接钳制在视口内
+      if (r.right - panelW >= PANEL_EDGE_PAD && r.right <= vw - PANEL_EDGE_PAD) {
+        panel.style.left = "auto";
+        panel.style.right = "0px";
+      } else if (r.left >= PANEL_EDGE_PAD && r.left + panelW <= vw - PANEL_EDGE_PAD) {
+        panel.style.left = "0px";
+        panel.style.right = "auto";
+      } else {
+        const clampedLeft = Math.max(
+          PANEL_EDGE_PAD,
+          Math.min(Math.max(PANEL_EDGE_PAD, vw - panelW - PANEL_EDGE_PAD), r.left + r.width * 0.5 - panelW * 0.5)
+        );
+        panel.style.left = `${Math.round(clampedLeft - r.left)}px`;
+        panel.style.right = "auto";
+      }
+
+      // 垂直方向：上方空间足够则向上展开，否则向下展开，并自动限制最大高度防溢出
+      const spaceAbove = r.top - PANEL_EDGE_PAD - PANEL_GAP;
+      const spaceBelow = vh - r.bottom - PANEL_EDGE_PAD - PANEL_GAP;
+      const maxCap = Math.round(vh * 0.76);
+      if (spaceAbove >= 360 || spaceAbove >= spaceBelow) {
+        panel.style.bottom = `${Math.round(r.height + PANEL_GAP)}px`;
+        panel.style.top = "auto";
+        panel.style.maxHeight = `${Math.max(220, Math.min(maxCap, Math.floor(spaceAbove)))}px`;
+      } else {
+        panel.style.top = `${Math.round(r.height + PANEL_GAP)}px`;
+        panel.style.bottom = "auto";
+        panel.style.maxHeight = `${Math.max(220, Math.min(maxCap, Math.floor(spaceBelow)))}px`;
+      }
+    };
+
+    let dragActive = false;
+    let dragMoved = false;
+    let dragPointerId = -1;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let dragOriginLeft = 0;
+    let dragOriginTop = 0;
+    let dragLastX = 0;
+    let dragLastY = 0;
+    let suppressFabClick = false;
+
+    const applyFabPos = () => {
+      if (dragActive) return;
+      const pos = state.fabPos;
+      if (pos && typeof pos === "object" && Number.isFinite(Number(pos.ox)) && Number.isFinite(Number(pos.oy))) {
+        const { w, h, vw, vh } = getFabMetrics();
+        const rawX = pos.ax === "right" ? vw - w - Number(pos.ox) : Number(pos.ox);
+        const rawY = pos.ay === "bottom" ? vh - h - Number(pos.oy) : Number(pos.oy);
+        const clamped = clampFabCoords(rawX, rawY);
+        root.setAttribute("data-custom-pos", "true");
+        root.style.setProperty("--studio-fab-x", `${Math.round(clamped.x)}px`);
+        root.style.setProperty("--studio-fab-y", `${Math.round(clamped.y)}px`);
+      } else {
+        root.removeAttribute("data-custom-pos");
+        root.style.removeProperty("--studio-fab-x");
+        root.style.removeProperty("--studio-fab-y");
+      }
+      if (state.panelOpen) positionPanel();
+    };
+
+    syncFabLayout = applyFabPos;
+    applyFabPos();
+
+    fab.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const r = root.getBoundingClientRect();
+      dragActive = true;
+      dragMoved = false;
+      dragPointerId = e.pointerId;
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      dragOriginLeft = r.left;
+      dragOriginTop = r.top;
+      dragLastX = r.left;
+      dragLastY = r.top;
+      try {
+        fab.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore pointer capture fallback
+      }
+    });
+
+    fab.addEventListener("pointermove", (e) => {
+      if (!dragActive || e.pointerId !== dragPointerId) return;
+      const dx = e.clientX - dragStartX;
+      const dy = e.clientY - dragStartY;
+      if (!dragMoved) {
+        if (Math.hypot(dx, dy) < 5) return;
+        dragMoved = true;
+        root.setAttribute("data-dragging", "true");
+        fab.style.setProperty("--mag-x", "0px");
+        fab.style.setProperty("--mag-y", "0px");
+        fab.dataset.magActive = "0";
+      }
+      const clamped = clampFabCoords(dragOriginLeft + dx, dragOriginTop + dy);
+      dragLastX = clamped.x;
+      dragLastY = clamped.y;
+      root.setAttribute("data-custom-pos", "true");
+      root.style.setProperty("--studio-fab-x", `${Math.round(clamped.x)}px`);
+      root.style.setProperty("--studio-fab-y", `${Math.round(clamped.y)}px`);
+      if (state.panelOpen) positionPanel();
+    });
+
+    const finishFabDrag = (e) => {
+      if (!dragActive || e.pointerId !== dragPointerId) return;
+      dragActive = false;
+      try {
+        if (fab.hasPointerCapture(e.pointerId)) fab.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      root.removeAttribute("data-dragging");
+      if (dragMoved) {
+        suppressFabClick = true;
+        setTimeout(() => {
+          suppressFabClick = false;
+        }, 0);
+        const { w, h, vw, vh } = getFabMetrics();
+        const clamped = clampFabCoords(dragLastX, dragLastY);
+        const ax = clamped.x + w * 0.5 < vw * 0.5 ? "left" : "right";
+        const ay = clamped.y + h * 0.5 < vh * 0.5 ? "top" : "bottom";
+        state.fabPos = {
+          ax,
+          ay,
+          ox: Math.round(ax === "left" ? clamped.x : vw - w - clamped.x),
+          oy: Math.round(ay === "top" ? clamped.y : vh - h - clamped.y),
+        };
+        applyFabPos();
+        saveState();
+      }
+    };
+
+    fab.addEventListener("pointerup", finishFabDrag);
+    fab.addEventListener("pointercancel", finishFabDrag);
+
+    // 右键单击一键回到默认右下角
+    fab.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (!state.fabPos) return;
+      state.fabPos = null;
+      applyFabPos();
+      saveState();
+    });
 
     // 优雅分页切换
     root.querySelectorAll(".agy-tab-btn").forEach((tabBtn) => {
@@ -3713,10 +3898,21 @@
     const togglePanel = (open) => {
       state.panelOpen = typeof open === "boolean" ? open : !state.panelOpen;
       panel.setAttribute("data-open", state.panelOpen ? "true" : "false");
-      if (state.panelOpen) syncChatWidthSlider();
+      if (state.panelOpen) {
+        positionPanel();
+        syncChatWidthSlider();
+      }
     };
 
-    fab.addEventListener("click", () => togglePanel());
+    fab.addEventListener("click", (e) => {
+      if (suppressFabClick) {
+        suppressFabClick = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      togglePanel();
+    });
     closeBtn.addEventListener("click", () => togglePanel(false));
 
     const wpPickBtn = root.querySelector("#agy-wp-pick");
@@ -3855,6 +4051,7 @@
       if (picker) picker.value = "#22d3ee";
 
       applyAccentOverride("");
+      applyFabPos();
       applyStateToDOM();
       resizeCanvases();
       syncAmbientAudio();
@@ -4245,6 +4442,7 @@
     window.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("keyup", onKeyUp, true);
     window.removeEventListener("resize", resizeCanvases);
+    syncFabLayout = null;
     if (device) {
       try {
         device.destroy();
